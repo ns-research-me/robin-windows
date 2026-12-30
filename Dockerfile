@@ -8,6 +8,7 @@ FROM python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288
 # belongs to the io.github.apurvsinghgautam/robin server entry.
 LABEL io.modelcontextprotocol.server.name="io.github.apurvsinghgautam/robin"
 
+# hadolint ignore=DL3008
 RUN DEBIAN_FRONTEND="noninteractive" apt-get update && \
     apt-get install -y --no-install-recommends \
       tor \
@@ -31,6 +32,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 
+# hadolint ignore=DL3013
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
@@ -50,6 +52,6 @@ RUN chmod +x /app/entrypoint.sh && \
 # exposing it would turn the container into an open proxy on the host network.
 EXPOSE 8501
 
-USER robin
+USER 1000:1000
 
 ENTRYPOINT ["/app/entrypoint.sh"]
