@@ -61,7 +61,7 @@ def get_tor_session():
         status_forcelist=[500, 502, 503, 504]
     )
     adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
+    session.mount("http://", adapter)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- http/.onion targets are reached through the Tor SOCKS proxy set below; cleartext never leaves via a direct connection
     session.mount("https://", adapter)
     session.proxies = dict(TOR_PROXIES)
     # Environment proxy variables would otherwise win over session.proxies and

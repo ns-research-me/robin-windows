@@ -87,7 +87,7 @@ def _build_session():
         raise_on_status=False,
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
-    session.mount("http://", adapter)
+    session.mount("http://", adapter)  # nosemgrep: python.lang.security.audit.insecure-transport.requests.request-session-with-http.request-session-with-http -- http/.onion targets are reached through the Tor SOCKS proxy set below; cleartext never leaves via a direct connection
     session.mount("https://", adapter)
     session.proxies = dict(TOR_PROXIES)
     # With trust_env on, requests merges HTTP_PROXY / HTTPS_PROXY / ALL_PROXY

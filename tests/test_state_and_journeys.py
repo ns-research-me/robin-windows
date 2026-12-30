@@ -1,5 +1,6 @@
 """State/event matrices for session memory and the investigation lifecycle (Rounds 4/11)."""
 import tempfile
+from pathlib import Path
 import unittest
 
 import mcp_server
@@ -111,7 +112,10 @@ class InvestigationLifecycleMatrix(unittest.TestCase):
             inv = _run(save=True, investigations_dir=tmp)
             self.assertEqual(inv.status, pipeline.STATUS_OK)
             self.assertIsNotNone(inv.saved_as)
-        inv = _run(save=True, investigations_dir="Z:\\nonexistent\\robin\\volume")
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "not-a-dir"
+            blocker.write_text("x")
+            inv = _run(save=True, investigations_dir=str(blocker / "robin"))
         self.assertEqual(inv.status, pipeline.STATUS_OK)
         self.assertIsNone(inv.saved_as)
 

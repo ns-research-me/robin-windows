@@ -1,0 +1,21 @@
+title = "Robin gitleaks config"
+
+[extend]
+useDefault = true
+
+# Documented false positives: test fixtures with fake secrets and one
+# prose line in the assurance case. Everything else still fails the scan.
+[[allowlists]]
+description = "Fake secrets in tests and assurance-case prose"
+regexes = [
+  "abcdefgh1234",
+  "gsk-abc",
+  "sampling/elicitation",
+]
+paths = [
+  "tests/test_secret_boundaries.py",
+  "tests/test_round2_hardening.py",
+  "tests/test_tool_error_containment.py",
+  "tests/test_config.py",
+  "docs/security/ASSURANCE_CASE.md",
+]
