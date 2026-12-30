@@ -1,7 +1,12 @@
 # `COPY . .` copies the whole build context, so everything below stays out of
 # the image: secrets, case data, and repo metadata the app never reads.
 
-# .env files hold API keys.
+# Secrets: .env files, Streamlit secrets, local TLS keys. The .env.example
+# documentation file is re-included below.
+.streamlit/secrets.toml
+.streamlit/secrets.*
+*.pem
+*.key
 .env
 .env.*
 # .env.example is documentation, not secrets. Last match wins, so this line
@@ -24,3 +29,16 @@ investigations/
 __pycache__/
 **/__pycache__/
 *.pyc
+.pytest_cache/
+.hypothesis/
+
+# Windows checkout artefacts: virtualenvs, bundled tor.exe, Tor's data
+# directory (client state/keys) and logs are host-local, never image content.
+.venv/
+venv/
+tor/
+tor-data/
+*.log
+
+# Tests are not needed at runtime.
+tests/

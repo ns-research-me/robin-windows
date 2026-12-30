@@ -32,7 +32,8 @@ import pipeline
 import scrape
 import search
 import store
-from config import redact_secrets, RobinConfig
+from config import (MAX_CUSTOM_INSTRUCTIONS_CHARS, MAX_QUERY_CHARS,
+                    redact_secrets, RobinConfig)
 from prompts import (
     FILTER_SYSTEM_PROMPT,
     FOLLOWUP_PERSONAS,
@@ -47,6 +48,35 @@ from prompts import (
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "robin"
+
+# --- Self-monitoring (observability) ----------------------------------------
+# Process-local counters of server-owned events only: names are fixed strings
+# and values are integers, so nothing untrusted can reach the health reply or
+# logs through them. Exposed by robin_health as "metrics:" and "signals:".
+_METRICS = collections.Counter()
+_METRIC_SIGNALS = (
+    ("quota_pressure", "quota_refusals", 3),
+    ("engines_failing", "engine_outages", 2),
+    ("tool_errors", "tool_errors", 3),
+    ("tor_unavailable", "tor_down", 3),
+)
+_METRIC_KEYS = ("searches", "scrapes", "investigations", "saves",
+                "quota_refusals", "tool_errors", "engine_outages",
+                "pages_read", "tor_down")
+
+
+def _bump(name: str, amount: int = 1) -> None:
+    _METRICS[name] += int(amount)
+
+
+def _signal_names():
+    return [label for label, metric, threshold in _METRIC_SIGNALS
+            if _METRICS[metric] >= threshold]
+
+
+def _metrics_line() -> str:
+    return "metrics: " + " ".join(
+        "{}={}".format(key, int(_METRICS[key])) for key in _METRIC_KEYS)
 
 # Every tool this server registers. Written out rather than derived so a tool
 # added by accident fails a test instead of shipping.
@@ -81,6 +111,14 @@ MAX_SAVED_MODEL_CHARS = 120
 MAX_SAVES_PER_WINDOW = 30
 SAVE_WINDOW_SECONDS = 600
 
+# The same runaway-host problem for tools that spend real money or time: one
+# job runs several model calls, sixteen searches and up to twenty scrapes, and
+# a health probe can call a hosted model or ping sixteen engines. Counted per
+# session over ten minutes (F-09).
+MAX_INVESTIGATIONS_PER_WINDOW = 20
+MAX_HEALTH_PROBES_PER_WINDOW = 30
+TOOL_WINDOW_SECONDS = 600
+
 # The clock the save cap reads. A module name rather than a direct call so a
 # test can move time without sleeping.
 _monotonic = time.monotonic
@@ -95,7 +133,13 @@ MAX_SCRAPE_OUTPUT_CHARS = 60_000
 CLIENT_RESULT_CAPS = {"claude-code": MAX_SCRAPE_OUTPUT_CHARS}
 
 # How much of the user's question the refine and filter tools accept.
-MAX_QUESTION_CHARS = 2_000
+MAX_QUESTION_CHARS = MAX_QUERY_CHARS
+# Text arguments a host can send to any tool are bounded, so a malformed or
+# malicious host cannot make the server hold or forward megabytes (F-06).
+MAX_MODEL_NAME_CHARS = 120
+MAX_SCRAPE_IDS = 100
+MAX_SCRAPE_URLS = 20
+MAX_SCRAPE_TARGETS = 100
 
 # The status a Tor-dependent tool reports before the daemon is listening. A
 # distinct word rather than an error, so a host can retry on it.
@@ -344,10 +388,31 @@ def _tor_message(tool: str) -> str:
 
 
 def _clean(value: Any, limit: int = 300) -> str:
-    """One line of trusted-looking text, with the untrusted parts defanged."""
+    """One line of trusted-looking text, with the untrusted parts defanged.
+
+    F-32: also defangs delimiter lookalikes, because caller/saved text is
+    echoed outside fences in places (search/refine echoes, resource names,
+    error details); a forged close marker there must not read as framing.
+    """
     text = scrape.scrub_untrusted_text(str(value or ""))
-    text = text.replace("\n", " ").replace("\r", " ").strip()
+    text = scrape._defang_sentinels(text)
+    text = (text.replace("\n", " ").replace("\r", " ")
+            .replace("\u2028", " ").replace("\u2029", " ").strip())
     return text[:limit]
+
+
+def _tool_error(cfg: RobinConfig, what: str, exc: Exception) -> str:
+    """F-18: an unexpected exception as a tool reply.
+
+    FastMCP's default handler returns str(exc) unfenced and unredacted, which
+    can carry a provider key or page text outside the fences. This keeps the
+    detail fenced and redacted, with the server's own sentence outside.
+    """
+    _bump("tool_errors")
+    detail = redact_secrets(str(exc), cfg) or exc.__class__.__name__
+    return ("error: {}\n\n{}".format(
+        what, scrape.fence_untrusted(
+            _clean(detail, MAX_DETAIL_CHARS), "an unexpected tool error")))
 
 
 def _host_count(entries) -> int:
@@ -554,6 +619,36 @@ class _SessionState:
         self.preset = None
         # When each of this session's recent saves happened, oldest first.
         self.saves = collections.deque()
+        # Expensive tool calls, same sliding-window shape as saves.
+        self.investigations = collections.deque()
+        self.probes = collections.deque()
+
+    def _reserve_slot(self, bucket, cap, now: float) -> Optional[float]:
+        while bucket and now - bucket[0] >= TOOL_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= cap:
+            return None
+        bucket.append(now)
+        return now
+
+    def _release_slot(self, bucket, slot: float) -> None:
+        try:
+            bucket.remove(slot)
+        except ValueError:
+            pass
+
+    def reserve_investigation(self, now: float) -> Optional[float]:
+        return self._reserve_slot(self.investigations,
+                                  MAX_INVESTIGATIONS_PER_WINDOW, now)
+
+    def release_investigation(self, slot: float) -> None:
+        self._release_slot(self.investigations, slot)
+
+    def reserve_probe(self, now: float) -> Optional[float]:
+        return self._reserve_slot(self.probes, MAX_HEALTH_PROBES_PER_WINDOW, now)
+
+    def release_probe(self, slot: float) -> None:
+        self._release_slot(self.probes, slot)
 
     def reserve_save(self, now: float) -> Optional[float]:
         """Take one slot of this session's save allowance, or None if it is spent.
@@ -749,11 +844,17 @@ class PresetChoice(BaseModel):
     )
 
 
+# Sources are trimmed to MAX_SAVED_* after receipt (losing a report over one
+# long field is worse); the schema still refuses a field large enough to be an
+# input-exhaustion attempt before it is held in memory (F-06).
+MAX_SOURCE_FIELD_INPUT_CHARS = 10_000
+
+
 class SavedSource(BaseModel):
     """One source a host cites in a report it saves."""
 
-    title: str = ""
-    link: str
+    title: str = Field(default="", max_length=MAX_SOURCE_FIELD_INPUT_CHARS)
+    link: str = Field(max_length=MAX_SOURCE_FIELD_INPUT_CHARS)
 
 
 def _scrubbed_block(value, limit: int) -> str:
@@ -841,14 +942,28 @@ def _md_line(value) -> str:
 
 
 def _md_link_text(value) -> str:
-    """Link text that cannot close its own brackets or open another link."""
-    return _md_line(value).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    """Link text that cannot close its brackets/link or open an HTML tag."""
+    return (_md_line(value).replace("\\", "\\\\").replace("[", "\\[")
+            .replace("]", "\\]").replace("<", "&lt;").replace(">", "&gt;"))
 
 
 def _md_url(value) -> str:
     """A URL for the `<...>` link form: nothing that ends it early."""
     return (_md_line(value).replace("<", "%3C").replace(">", "%3E")
             .replace(" ", "%20"))
+
+
+def _md_safe_url(value) -> str:
+    """Link destination accepted in a saved Markdown snapshot: http(s) only
+    (R2: host-supplied javascript:/data: links must not become clickable)."""
+    url = _md_line(value)
+    if not url or len(url) > 500 or not url.lower().startswith(("http://", "https://")):
+        return ""
+    # Angle brackets are percent-encoded by _md_url; quotes/backticks/controls
+    # are refused outright.
+    if any(ch in url for ch in '"\'`') or any(ord(ch) < 0x21 for ch in url):
+        return ""
+    return url
 
 
 def _render_markdown(record: dict) -> str:
@@ -876,7 +991,11 @@ def _render_markdown(record: dict) -> str:
         for source in sources:
             link = source.get("link") or ""
             title = source.get("title") or link
-            lines.append("- [{}](<{}>)".format(_md_link_text(title), _md_url(link)))
+            safe = _md_safe_url(link)
+            if safe:
+                lines.append("- [{}](<{}>)".format(_md_link_text(title), _md_url(safe)))
+            else:
+                lines.append("- " + _md_link_text(title))
     pivots = [p for p in record.get("pivots") or [] if _md_line(p)]
     if pivots:
         lines += ["", "## Pivots", ""] + ["- " + _md_line(p) for p in pivots]
@@ -919,7 +1038,9 @@ def _read_saved_investigation(directory: Path, filename: str) -> Optional[str]:
     if path.parent != root:
         return None
     try:
-        record = json.loads(path.read_text())
+        if path.stat().st_size > store.MAX_INVESTIGATION_FILE_BYTES:
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(record, dict):
@@ -983,6 +1104,20 @@ UNWRITABLE_MESSAGE = (
     "the investigations directory is not writable. See \"{}\" in "
     "TROUBLESHOOTING.md.".format(store.TROUBLESHOOTING_SECTION))
 
+INVESTIGATION_LIMIT_MESSAGE = (
+    "this session has run {} investigations in the last 10 minutes, which is "
+    "the limit. Robin caps whole runs per session so a runaway client cannot "
+    "spend the model budget in a loop. If a person asked for these runs, wait "
+    "a few minutes; if not, stop and tell the user.".format(MAX_INVESTIGATIONS_PER_WINDOW)
+)
+
+PROBE_LIMIT_MESSAGE = (
+    "this session has run {} health probes (model or search-engine) in the "
+    "last 10 minutes, which is the limit. Wait a few minutes before probing "
+    "again; if nobody asked for this loop, stop and tell the user.".format(
+        MAX_HEALTH_PROBES_PER_WINDOW)
+)
+
 
 async def _persist(state, record, investigations_dir, cfg):
     """Save one validated record against this session's allowance. Returns
@@ -1034,12 +1169,24 @@ def build_server(cfg: Optional[RobinConfig] = None,
             allow_clearweb=allow_clearweb))
     run_fn = run_fn or pipeline.run_investigation
     tor_probe = tor_probe or (lambda: probe_tor(bootstrap_log=cfg.tor_log))
+    _raw_tor_probe = tor_probe
+
+    def _tor_ok() -> bool:
+        """F-18: a probe that raises counts as not ready, never a raw error."""
+        try:
+            ready = bool(_raw_tor_probe())
+        except Exception:
+            ready = False
+        if not ready:
+            _bump("tor_down")
+        return ready
     model_choices_fn = model_choices_fn or (lambda c: llm_utils.get_model_choices(c))
     llm_health_fn = llm_health_fn or (lambda model, c: health.check_llm_health(model, c))
     engines_fn = engines_fn or (lambda: health.check_search_engines())
     refine_fn = refine_fn or (lambda model, question: llm.refine_query(model, question))
     filter_fn = filter_fn or (lambda model, query, results, limit:
-                              llm.filter_results_detailed(model, query, results, limit=limit))
+                              llm.filter_results_detailed(model, query, results, limit=limit,
+                                                          cfg=cfg))
     get_llm_fn = get_llm_fn or (lambda name, c: llm.get_llm(name, c))
 
     d_threads = cfg.default_threads
@@ -1078,7 +1225,7 @@ def build_server(cfg: Optional[RobinConfig] = None,
                           "result the engines found.")]
     search_default = d_results if cfg.default_max_results_set else None
     MaxChars = Annotated[Optional[int], Field(
-        ge=0, description="Most characters one call may return. Leave it out "
+        ge=0, le=1_000_000, description="Most characters one call may return. Leave it out "
                           "for no cap, or Robin's cap for a client known to "
                           "cut long results; 0 is no cap.")]
     Pages = Annotated[int, Field(ge=3, le=20, description="Pages to read.")]
@@ -1089,12 +1236,15 @@ def build_server(cfg: Optional[RobinConfig] = None,
 
     @mcp.tool(title="Search the dark web", description=SEARCH_DESCRIPTION)
     async def robin_search(ctx: Context,
-                           query: str,
+                           query: Annotated[str, Field(max_length=MAX_QUESTION_CHARS)],
                            max_results: SearchResults = search_default,
                            threads: Threads = d_threads,
-                           preset: str = "",
+                           preset: Annotated[str, Field(max_length=60)] = "",
                            user_chose: bool = False) -> str:
         state = state_for(ctx)
+        if len(query) > MAX_QUESTION_CHARS:
+            return ("error: query is longer than {} characters, so nothing was "
+                    "searched.".format(MAX_QUESTION_CHARS))
         if preset and preset not in PRESET_PROMPTS:
             return ("error: unknown preset {!r}, so nothing was searched. "
                     "Use the key of the research domain the user "
@@ -1105,16 +1255,27 @@ def build_server(cfg: Optional[RobinConfig] = None,
             return _needs_domain(preset)
         # Recorded only once the search can actually run: a refused call must
         # not re-label the results and ids an earlier search left in place.
-        if not tor_probe():
+        if not _tor_ok():
             return _tor_message("robin_search")
         state.preset = chosen
 
-        outcome = await anyio.to_thread.run_sync(
-            functools.partial(search_fn, query, threads))
-        found, stats = outcome["results"], outcome["stats"]
-        entries = state.search.replace(
-            found if max_results is None else found[:max_results])
+        try:
+            outcome = await anyio.to_thread.run_sync(
+                functools.partial(search_fn, query, threads))
+            found, stats = outcome["results"], outcome["stats"]
+        except Exception as exc:  # F-18: no raw FastMCP error text
+            return "status: failed\n" + _tool_error(
+                cfg, "the search failed. Nothing was saved.", exc)
+        # search.get_search_results_detailed already caps; repeat it here so a
+        # search seam cannot hand the session more than the global ceiling.
+        if max_results is not None:
+            found = found[:max_results]
+        found = found[:search.MAX_SEARCH_RESULTS]
+        entries = state.search.replace(found)
         state.search.outage = search.engines_unreachable(stats)
+        _bump("searches")
+        if state.search.outage:
+            _bump("engine_outages")
 
         depth = {"max_results": "all" if max_results is None else max_results,
                  "threads": threads}
@@ -1133,12 +1294,12 @@ def build_server(cfg: Optional[RobinConfig] = None,
                     "The engines returned nothing for {!r}. That is a real "
                     "answer. Try a different refinement, or tell the user the "
                     "dark web has nothing on this.\n{}{}".format(
-                        query, _coverage_line(entries, stats),
+                        _clean(query, 300), _coverage_line(entries, stats),
                         _footer(cfg, **depth)))
 
         listing = _listing(entries)
         return "status: ok\n{} results for {!r}.\n{}\n\n{}\n{}".format(
-            len(entries), query, _coverage_line(entries, stats),
+            len(entries), _clean(query, 300), _coverage_line(entries, stats),
             scrape.fence_untrusted(listing, "dark web search engines"),
             _footer(cfg, **depth))
 
@@ -1161,12 +1322,15 @@ def build_server(cfg: Optional[RobinConfig] = None,
                 functools.partial(get_llm_fn, name, cfg))
         except Exception as exc:  # a missing key or an unknown model name
             logger.warning("The relevance pass could not load a model: %s",
-                           _clean(exc, MAX_DETAIL_CHARS))
+                           _clean(redact_secrets(exc, cfg), MAX_DETAIL_CHARS))
             return
         yield built, "a model Robin is configured with"
 
     @mcp.tool(title="Refine a dark web query", description=REFINE_DESCRIPTION)
-    async def robin_refine(ctx: Context, query: str, model: str = "") -> str:
+    async def robin_refine(
+            ctx: Context,
+            query: Annotated[str, Field(max_length=MAX_QUESTION_CHARS)],
+            model: Annotated[str, Field(max_length=MAX_MODEL_NAME_CHARS)] = "") -> str:
         question = _clean(query, MAX_QUESTION_CHARS)
         if not question:
             return "error: nothing to refine. Pass the user's question as `query`."
@@ -1176,7 +1340,7 @@ def build_server(cfg: Optional[RobinConfig] = None,
                     functools.partial(refine_fn, judge, question))
             except Exception as exc:
                 logger.warning("robin_refine: %s did not answer: %s", used,
-                               _clean(exc, MAX_DETAIL_CHARS))
+                               _clean(redact_secrets(exc, cfg), MAX_DETAIL_CHARS))
                 continue
             # Written from the user's question alone, never from a page, so it
             # is not fenced; it is still defanged and cut to one short line.
@@ -1193,7 +1357,10 @@ def build_server(cfg: Optional[RobinConfig] = None,
                 "\n\nquestion: {}".format(_prompt_for_host(REFINE_SYSTEM_PROMPT), question))
 
     @mcp.tool(title="Keep only on-topic results", description=FILTER_DESCRIPTION)
-    async def robin_filter(ctx: Context, query: str, model: str = "") -> str:
+    async def robin_filter(
+            ctx: Context,
+            query: Annotated[str, Field(max_length=MAX_QUESTION_CHARS)],
+            model: Annotated[str, Field(max_length=MAX_MODEL_NAME_CHARS)] = "") -> str:
         memory = state_for(ctx).search
         if memory.tag is None:
             return ("error: no robin_search has run in this session yet, so "
@@ -1226,7 +1393,7 @@ def build_server(cfg: Optional[RobinConfig] = None,
                     filter_fn, judge, topic, results, len(results)))
             except Exception as exc:
                 logger.warning("robin_filter: %s did not answer: %s", used,
-                               _clean(exc, MAX_DETAIL_CHARS))
+                               _clean(redact_secrets(exc, cfg), MAX_DETAIL_CHARS))
                 continue
             # Prose is the model talking, not choosing: parsed as indices, "I
             # cannot assess result 3" would keep one result and drop the rest.
@@ -1274,18 +1441,24 @@ def build_server(cfg: Optional[RobinConfig] = None,
     # --- scrape ---
 
     @mcp.tool(title="Read pages over Tor", description=SCRAPE_DESCRIPTION)
-    async def robin_scrape(ctx: Context,
-                           ids: Optional[List[str]] = None,
-                           urls: Optional[List[str]] = None,
-                           content_chars: Chars = d_chars,
-                           threads: Threads = d_threads,
-                           allow_clearweb: bool = False,
-                           max_chars: MaxChars = None) -> str:
+    async def robin_scrape(
+            ctx: Context,
+            ids: Annotated[Optional[List[Annotated[str, Field(max_length=64)]]],
+                           Field(max_length=MAX_SCRAPE_IDS)] = None,
+            urls: Annotated[Optional[List[Annotated[str, Field(max_length=500)]]],
+                            Field(max_length=MAX_SCRAPE_URLS)] = None,
+            content_chars: Chars = d_chars,
+            threads: Threads = d_threads,
+            allow_clearweb: bool = False,
+            max_chars: MaxChars = None) -> str:
         ids = list(ids or [])
         urls = list(urls or [])
         if not ids and not urls:
             return ("error: nothing to scrape. Pass `ids` from the last "
                     "robin_search, or explicit .onion `urls`.")
+        if len(ids) > MAX_SCRAPE_IDS or len(urls) > MAX_SCRAPE_URLS:
+            return ("error: too many targets in one call (at most {} ids and "
+                    "{} urls); nothing was fetched.".format(MAX_SCRAPE_IDS, MAX_SCRAPE_URLS))
 
         memory = state_for(ctx).search
         targets = []
@@ -1345,7 +1518,12 @@ def build_server(cfg: Optional[RobinConfig] = None,
                             scrape.fence_untrusted(url, "a url you passed")))
             targets.append({"link": url, "title": url, "id": "u%d" % (len(targets) + 1)})
 
-        if not tor_probe():
+        if len(targets) > MAX_SCRAPE_TARGETS:
+            return ("error: {} targets in one call is over the limit of {}; "
+                    "nothing was fetched. Split the call.".format(
+                        len(targets), MAX_SCRAPE_TARGETS))
+
+        if not _tor_ok():
             return _tor_message("robin_scrape")
 
         # The full report instructions ride on the first reply and on the one
@@ -1379,9 +1557,14 @@ def build_server(cfg: Optional[RobinConfig] = None,
                     "raise max_chars if your client takes longer "
                     "results.".format(cap, content_chars, names))
 
-        records = await anyio.to_thread.run_sync(functools.partial(
-            scrape_fn, targets, threads, content_chars, allow_clearweb))
-        records = dict(records or {})
+        try:
+            records = await anyio.to_thread.run_sync(functools.partial(
+                scrape_fn, targets, threads, content_chars, allow_clearweb))
+            records = dict(records or {})
+        except Exception as exc:  # F-18
+            return "status: failed\n" + _tool_error(
+                cfg, "the scrape failed. Nothing was read.", exc)
+        _bump("scrapes")
 
         blocks = []
         read = 0
@@ -1391,6 +1574,8 @@ def build_server(cfg: Optional[RobinConfig] = None,
                     record.get("status"), _SCRAPE_STATUSES) == scrape.STATUS_OK:
                 read += 1
             blocks.append(_page_block(target, record, content_chars))
+        if read:
+            _bump("pages_read", read)
 
         # Checked again: the pre-check assumes the scraper honours
         # content_chars, and this keeps the reply under the cap if it does not.
@@ -1408,16 +1593,18 @@ def build_server(cfg: Optional[RobinConfig] = None,
     # --- investigate ---
 
     @mcp.tool(title="Run a whole investigation")
-    async def robin_investigate(ctx: Context,
-                                query: str,
-                                preset: str = "",
-                                user_chose: bool = False,
-                                custom_instructions: str = "",
-                                model: str = "",
-                                max_results: Results = d_results,
-                                max_scrape: Pages = d_scrape,
-                                content_chars: Chars = d_chars,
-                                threads: Threads = d_threads) -> str:
+    async def robin_investigate(
+            ctx: Context,
+            query: Annotated[str, Field(max_length=MAX_QUESTION_CHARS)],
+            preset: Annotated[str, Field(max_length=60)] = "",
+            user_chose: bool = False,
+            custom_instructions: Annotated[
+                str, Field(max_length=MAX_CUSTOM_INSTRUCTIONS_CHARS)] = "",
+            model: Annotated[str, Field(max_length=MAX_MODEL_NAME_CHARS)] = "",
+            max_results: Results = d_results,
+            max_scrape: Pages = d_scrape,
+            content_chars: Chars = d_chars,
+            threads: Threads = d_threads) -> str:
         """Run refine, search, filter, scrape, summarize and save in one call.
 
         A convenience, not the main path. It runs on your model through MCP
@@ -1426,7 +1613,14 @@ def build_server(cfg: Optional[RobinConfig] = None,
         at the tools-and-prompts workflow, which needs nothing extra. Pass the
         research domain the user chose as `preset`, with `user_chose=true`.
         """
-        if not tor_probe():
+        if (len(query) > MAX_QUESTION_CHARS
+                or len(custom_instructions) > MAX_CUSTOM_INSTRUCTIONS_CHARS
+                or len(model) > MAX_MODEL_NAME_CHARS):
+            return ("error: query (max {}), custom_instructions (max {}) or "
+                    "model (max {}) is too long, so nothing ran.".format(
+                        MAX_QUESTION_CHARS, MAX_CUSTOM_INSTRUCTIONS_CHARS,
+                        MAX_MODEL_NAME_CHARS))
+        if not _tor_ok():
             return _tor_message("robin_investigate")
 
         can_sample, _ = _client_capabilities(ctx)
@@ -1435,11 +1629,23 @@ def build_server(cfg: Optional[RobinConfig] = None,
         if preset and preset not in PRESET_PROMPTS:
             return ("error: unknown preset {!r}. Choose one of: {}.".format(
                 _clean(preset, 60), ", ".join(PRESET_PROMPTS)))
+        state = state_for(ctx)
+        slot = state.reserve_investigation(_monotonic())
+        if slot is None:
+            _bump("quota_refusals")
+            return "error: " + INVESTIGATION_LIMIT_MESSAGE
+        _bump("investigations")
+
+        def _drop(text):
+            """Hand the allowance slot back for an early return or failed run."""
+            state.release_investigation(slot)
+            return text
+
         # The one-call path takes the domain the way robin_search does.
-        chosen = await _users_domain(ctx, preset, user_chose, state_for(ctx), cfg)
+        chosen = await _users_domain(ctx, preset, user_chose, state, cfg)
         if chosen is None:
-            return _must_choose_a_domain(preset)
-        state_for(ctx).preset = chosen
+            return _drop(_must_choose_a_domain(preset))
+        state.preset = chosen
 
         llm_factory = None
         used = ""
@@ -1456,7 +1662,7 @@ def build_server(cfg: Optional[RobinConfig] = None,
             model = model or cfg.robin_model or await anyio.to_thread.run_sync(
                 _default_model, model_choices_fn, cfg)
             if not model:
-                return _no_model_message()
+                return _drop(_no_model_message())
             used = "a model Robin is configured with"
 
         total = len(STAGES)
@@ -1485,10 +1691,14 @@ def build_server(cfg: Optional[RobinConfig] = None,
                         "with." if can_sample else "")
             # A provider's error can quote a page back, so it is fenced like
             # any other remote text rather than printed as Robin's own.
-            return ("status: failed\nFailed to {}. Nothing was saved.{}\n\n{}".format(
+            return _drop("status: failed\nFailed to {}. Nothing was saved.{}\n\n{}".format(
                 exc.action, fallback,
-                scrape.fence_untrusted(_clean(str(exc.original), 500),
-                                       "the error the provider returned")))
+                scrape.fence_untrusted(
+                    _clean(redact_secrets(str(exc.original), cfg), 500),
+                    "the error the provider returned")))
+        except Exception as exc:  # F-18: unexpected failure, still fenced/redacted
+            return _drop("status: failed\n" + _tool_error(
+                cfg, "the investigation failed unexpectedly. Nothing was saved.", exc))
 
         # Saved here rather than by the pipeline, so a finished run passes the
         # same scrubbing, bounds and per-session allowance as
@@ -1501,7 +1711,8 @@ def build_server(cfg: Optional[RobinConfig] = None,
                 report=investigation.summary, sources=investigation.filtered,
                 refined_query=investigation.refined,
                 custom_instructions=investigation.custom_instructions,
-                pivots=investigation.pivots, model=investigation.model,
+                pivots=investigation.pivots,
+                model=redact_secrets(investigation.model, cfg),
                 measured={
                     "max_results": investigation.max_results,
                     "max_scrape": investigation.max_scrape,
@@ -1512,33 +1723,45 @@ def build_server(cfg: Optional[RobinConfig] = None,
                 },
                 started_at=investigation.started_at,
                 finished_at=investigation.finished_at)
-            filename, why = await _persist(state_for(ctx), record,
-                                           investigations_dir, cfg)
+            try:
+                filename, why = await _persist(state, record,
+                                               investigations_dir, cfg)
+            except Exception as exc:  # F-18: the report is still returned
+                logger.warning("Saving a finished investigation failed: %s",
+                               _clean(redact_secrets(exc, cfg), MAX_DETAIL_CHARS))
+                filename, why = None, "error"
             investigation.saved_as = filename
+            if filename:
+                _bump("saves")
             if why == "quota":
+                _bump("quota_refusals")
                 not_saved = ("not saved: " + SAVE_LIMIT_MESSAGE + " The report is "
                              "below; save it later with robin_save_investigation "
                              "if the user wants it kept.")
+            elif why == "error":
+                not_saved = ("not saved: an unexpected storage error occurred. "
+                             "The report is below and intact in this reply.")
             elif why:
                 not_saved = "not saved: " + UNWRITABLE_MESSAGE
         return _render_investigation(investigation, used, not_saved,
-                                     cap=_scrape_cap(ctx, None))
+                                     cap=_scrape_cap(ctx, None), cfg=cfg)
 
     # --- saving a report the host wrote ---
 
     @mcp.tool(title="Save an investigation you ran")
     async def robin_save_investigation(
             ctx: Context,
-            query: str,
-            preset: str,
+            query: Annotated[str, Field(max_length=MAX_SAVED_QUERY_CHARS)],
+            preset: Annotated[str, Field(max_length=60)],
             summary: Annotated[str, Field(max_length=MAX_SAVED_SUMMARY_CHARS)],
             sources: Annotated[Optional[List[SavedSource]],
                                Field(max_length=MAX_SAVED_SOURCES)] = None,
-            refined_query: str = "",
-            custom_instructions: str = "",
-            pivots: Annotated[Optional[List[str]],
+            refined_query: Annotated[str, Field(max_length=MAX_SAVED_QUERY_CHARS)] = "",
+            custom_instructions: Annotated[
+                str, Field(max_length=MAX_SAVED_INSTRUCTIONS_CHARS)] = "",
+            pivots: Annotated[Optional[List[Annotated[str, Field(max_length=MAX_SAVED_PIVOT_CHARS)]]],
                               Field(max_length=MAX_SAVED_PIVOTS)] = None,
-            model: str = "host") -> str:
+            model: Annotated[str, Field(max_length=MAX_SAVED_MODEL_CHARS)] = "host") -> str:
         """Save a report you wrote from Robin's search and scrape results.
 
         It is saved under the investigations volume beside every UI and
@@ -1568,14 +1791,19 @@ def build_server(cfg: Optional[RobinConfig] = None,
             query=query, preset_key=preset_key, report=report,
             sources=sources or [], refined_query=refined_query,
             custom_instructions=custom_instructions, pivots=pivots or [],
-            model=model)
-        filename, why = await _persist(state_for(ctx), record,
-                                       investigations_dir, cfg)
+            model=redact_secrets(model, cfg))
+        try:
+            filename, why = await _persist(state_for(ctx), record,
+                                           investigations_dir, cfg)
+        except Exception as exc:  # F-18
+            return _tool_error(cfg, "the investigation was not saved.", exc)
         if why == "quota":
+            _bump("quota_refusals")
             return "error: nothing was saved: " + SAVE_LIMIT_MESSAGE
         if why:
             return ("error: the investigation was not saved: " + UNWRITABLE_MESSAGE
                     + " Your report is intact in this conversation.")
+        _bump("saves")
 
         uri = RESOURCE_PREFIX + filename
         # The saved copy sits in a volume the user usually cannot open, so the
@@ -1610,15 +1838,21 @@ def build_server(cfg: Optional[RobinConfig] = None,
         Empty is normal and fine: Robin needs no model of its own when your
         client offers sampling or when you drive the workflow yourself.
         """
-        choices = await anyio.to_thread.run_sync(
-            functools.partial(model_choices_fn, cfg))
-        choices = list(choices or [])
+        try:
+            choices = await anyio.to_thread.run_sync(
+                functools.partial(model_choices_fn, cfg))
+            choices = list(choices or [])
+        except Exception as exc:  # F-18
+            return "status: failed\n" + _tool_error(
+                cfg, "the model list could not be loaded.", exc)
         if not choices:
             return ("status: ok\nNo provider is configured, so Robin has no "
                     "model of its own. That is not a problem: run the workflow "
                     "with robin_search, robin_scrape and the prompts, or let "
                     "robin_investigate use your model through sampling.")
-        names = "\n".join("- " + str(c) for c in choices)
+        # R11-F3: a hostile provider can echo a key back inside a model id.
+        choices = [redact_secrets(str(c), cfg) for c in choices]
+        names = "\n".join("- " + c for c in choices)
         return ("status: ok\n{} models available. The names come from the "
                 "providers' own model lists, so they are inside untrusted-data "
                 "delimiters; pass one as `model` exactly as written.\n\n{}".format(
@@ -1626,35 +1860,63 @@ def build_server(cfg: Optional[RobinConfig] = None,
                         names, "model names listed by the configured providers")))
 
     @mcp.tool(title="Check Robin's health")
-    async def robin_health(model: str = "", check_engines: bool = False) -> str:
+    async def robin_health(
+            ctx: Context,
+            model: Annotated[str, Field(max_length=MAX_MODEL_NAME_CHARS)] = "",
+            check_engines: bool = False) -> str:
         """Report whether Tor is up, and optionally probe a model or the engines.
 
         Answers immediately and never touches the network unless asked to, so
         it stays usable while a long investigation is running.
         """
-        tor_up = await anyio.to_thread.run_sync(tor_probe)
-        lines = ["status: ok",
-                 "tor: {}".format("up" if tor_up else "down ({})".format(TOR_BOOTSTRAPPING))]
-        if model:
-            probe = await anyio.to_thread.run_sync(
-                functools.partial(llm_health_fn, model, cfg)) or {}
-            latency = _number(probe.get("latency_ms"))
-            lines.append("model: {}{}".format(
-                _status_word(probe.get("status"), _HEALTH_STATUSES),
-                " ({} ms)".format(latency) if latency is not None else ""))
-            # The provider's name and its error text come back from the
-            # provider, so they stay inside the fence.
-            lines.append(scrape.fence_untrusted(
-                "model: {}\nprovider: {}\nerror: {}".format(
-                    model, probe.get("provider") or "", probe.get("error") or "none"),
-                "model health probe", max_chars=2000))
-        if check_engines:
-            if not tor_up:
-                lines.append("engines: not probed, Tor is not up yet")
-            else:
-                engines = await anyio.to_thread.run_sync(engines_fn)
-                up = sum(1 for e in engines if e.get("status") == "up")
-                lines.append("engines: {} of {} up".format(up, len(engines)))
+        if len(model) > MAX_MODEL_NAME_CHARS:
+            return ("error: model name is longer than {} characters, so nothing "
+                    "was probed.".format(MAX_MODEL_NAME_CHARS))
+        state = state_for(ctx)
+        slot = None
+        if model or check_engines:
+            slot = state.reserve_probe(_monotonic())
+            if slot is None:
+                _bump("quota_refusals")
+                return "error: " + PROBE_LIMIT_MESSAGE
+        try:
+            tor_up = await anyio.to_thread.run_sync(tor_probe)
+            lines = ["status: ok",
+                     "tor: {}".format("up" if tor_up else "down ({})".format(TOR_BOOTSTRAPPING))]
+            probed = False
+            if model:
+                probe = await anyio.to_thread.run_sync(
+                    functools.partial(llm_health_fn, model, cfg)) or {}
+                probed = True
+                latency = _number(probe.get("latency_ms"))
+                safe_model = redact_secrets(model, cfg)
+                lines.append("model: {}{}".format(
+                    _status_word(probe.get("status"), _HEALTH_STATUSES),
+                    " ({} ms)".format(latency) if latency is not None else ""))
+                # The provider's name and its error text come back from the
+                # provider, so they stay inside the fence.
+                lines.append(scrape.fence_untrusted(
+                    "model: {}\nprovider: {}\nerror: {}".format(
+                        safe_model, probe.get("provider") or "",
+                        redact_secrets(probe.get("error") or "none", cfg)),
+                    "model health probe", max_chars=2000))
+            if check_engines:
+                if not tor_up:
+                    lines.append("engines: not probed, Tor is not up yet")
+                else:
+                    engines = await anyio.to_thread.run_sync(engines_fn)
+                    probed = True
+                    up = sum(1 for e in engines if e.get("status") == "up")
+                    lines.append("engines: {} of {} up".format(up, len(engines)))
+            lines.append("signals: {}".format(", ".join(_signal_names()) or "ok"))
+            lines.append(_metrics_line())
+        except Exception as exc:  # F-18
+            if slot is not None:
+                state.release_probe(slot)
+            return "status: failed\n" + _tool_error(
+                cfg, "the health probe failed unexpectedly.", exc)
+        if slot is not None and not probed:
+            state.release_probe(slot)
         return "\n".join(lines)
 
     @mcp.tool(title="List saved investigations")
@@ -1664,8 +1926,12 @@ def build_server(cfg: Optional[RobinConfig] = None,
         Each one is also readable as a resource at
         `robin://investigations/<filename>`.
         """
-        saved = await anyio.to_thread.run_sync(load_saved)
-        saved = list(saved or [])[:limit]
+        try:
+            saved = await anyio.to_thread.run_sync(load_saved)
+            saved = list(saved or [])[:limit]
+        except Exception as exc:  # F-18
+            return "status: failed\n" + _tool_error(
+                cfg, "saved investigations could not be listed.", exc)
         if not saved:
             return "status: ok\nNo saved investigations yet."
         uris, details = [], []
@@ -1849,7 +2115,7 @@ def _needs_domain(proposed: str) -> str:
 
 
 def _render_investigation(inv, used: str, not_saved: str = "",
-                          cap: Optional[int] = None) -> str:
+                          cap: Optional[int] = None, cfg=None) -> str:
     """robin_investigate's reply. Only a validated status, counts, the resource
     URI and the server's own sentences sit outside a fence; the model name,
     refined query, report, pivots and sources are all fenced."""
@@ -1865,7 +2131,7 @@ def _render_investigation(inv, used: str, not_saved: str = "",
         return "\n".join(head)
     if status == pipeline.STATUS_NO_RESULTS:
         head.append("The engines returned nothing for {!r}. That is a real "
-                    "answer.".format(inv.query))
+                    "answer.".format(_clean(inv.query, 300)))
         return "\n".join(head)
     if status == pipeline.STATUS_NOTHING_READABLE:
         head.append("{} results came back and {} were on topic, but none of the "
@@ -1894,7 +2160,8 @@ def _render_investigation(inv, used: str, not_saved: str = "",
     else:
         head.append(not_saved or "not saved")
 
-    details = "model: {}\nrefined query: {}".format(inv.model or "", inv.refined or "")
+    details = "model: {}\nrefined query: {}".format(
+        redact_secrets(inv.model or "", cfg), redact_secrets(inv.refined or "", cfg))
     sources = "\n".join("- {} — {}".format(s.get("title") or "", s.get("link") or "")
                         for s in inv.filtered)
     # The report and pivots are a model's output from untrusted pages, and an

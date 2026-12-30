@@ -88,5 +88,23 @@ echo "Refreshing model list from providers..."
 python3 -c "import model_registry; model_registry.refresh(verbose=True)" || \
   echo "Model refresh skipped; using bundled model list."
 
+# A published Streamlit UI has no built-in login. Fail closed: generate a
+# token and print it to the container log unless the operator set one (or
+# explicitly opted out for a trusted local network). Strip whitespace so a
+# whitespace-only value cannot bypass generation while the UI treats it as
+# unset (F-26).
+ROBIN_UI_TOKEN="$(printf '%s' "${ROBIN_UI_TOKEN:-}" | tr -d '[:space:]')"
+export ROBIN_UI_TOKEN
+if [ -z "${ROBIN_UI_TOKEN}" ]; then
+  if [ "${ROBIN_UI_ALLOW_UNAUTHENTICATED:-}" = "1" ]; then
+    echo "WARNING: ROBIN_UI_ALLOW_UNAUTHENTICATED=1 - anyone who can reach port 8501 can spend your API keys and read saved investigations." >&2
+  else
+    ROBIN_UI_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" || exit 1
+    export ROBIN_UI_TOKEN
+    echo "UI access token (ROBIN_UI_TOKEN): $ROBIN_UI_TOKEN" >&2
+    echo "Open http://localhost:8501 and enter it. Set ROBIN_UI_TOKEN to choose your own, or ROBIN_UI_ALLOW_UNAUTHENTICATED=1 to opt out (not recommended)." >&2
+  fi
+fi
+
 echo "Starting Robin: AI-Powered Dark Web OSINT Tool..."
 exec streamlit run ui.py --server.port=8501 --server.address=0.0.0.0

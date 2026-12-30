@@ -205,6 +205,8 @@ def fetch_search_results_detailed(endpoint, query):
                 if not _is_useful_title(title):
                     continue
                 links.append({"title": title, "link": target})
+                if len(links) >= MAX_RESULTS_PER_ENGINE:
+                    break
             except Exception:
                 continue
         status = ENGINE_OK if links else ENGINE_EMPTY
@@ -238,6 +240,12 @@ def _dedup_key(link):
 
 # How many results one onion host may contribute.
 MAX_RESULTS_PER_HOST = 3
+
+# F-07: a hostile (or compromised) engine page of 2 MB can carry thousands of
+# anchor tags on distinct hosts; one engine's contribution and the merged
+# result set are capped so prompts, replies and memory stay bounded.
+MAX_RESULTS_PER_ENGINE = 40
+MAX_SEARCH_RESULTS = 300
 
 
 def _result_host(link):
@@ -276,13 +284,24 @@ def tor_bootstrapped(log_path) -> bool:
     """True when Tor's log says it can build circuits, or there is no log to read.
 
     The SOCKS port opens about twenty seconds earlier, and a search started in
-    that window loses engines.
+    that window loses engines. The marker is scanned in bounded chunks so a
+    log that has grown for weeks is not read into memory whole (F-12).
     """
     if not log_path:
         return True
+    marker = TOR_BOOTSTRAP_MARK.encode("utf-8")
+    keep = len(marker) - 1
     try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
-            return TOR_BOOTSTRAP_MARK in handle.read()
+        with open(log_path, "rb") as handle:
+            overlap = b""
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    return False
+                window = overlap + chunk
+                if marker in window:
+                    return True
+                overlap = window[-keep:] if keep else b""
     except OSError:
         return True
 
@@ -366,6 +385,8 @@ def get_search_results_detailed(refined_query, max_workers=5, per_host_limit=Non
              for result in raw if not is_abuse_material(result)]
     deduped = _deduplicate(clean)
     kept = _cap_per_host(deduped, limit)
+    capped = max(0, len(kept) - MAX_SEARCH_RESULTS)
+    kept = kept[:MAX_SEARCH_RESULTS]
     engines = [record for _, record in sorted(records, key=lambda pair: pair[0])]
 
     def count(status):
@@ -381,7 +402,9 @@ def get_search_results_detailed(refined_query, max_workers=5, per_host_limit=Non
             "results_raw": len(raw),
             "results_dropped_abuse": len(raw) - len(clean),
             "results_after_dedup": len(deduped),
+            "results_capped": capped,
             "results_kept": len(kept),
+            "max_results_per_engine": MAX_RESULTS_PER_ENGINE,
             "distinct_hosts": len({_result_host(r.get("link")) for r in kept}),
             "per_host_limit": limit,
             # Per engine, in the order SEARCH_ENGINES lists them. The links

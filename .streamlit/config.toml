@@ -1,5 +1,11 @@
 [server]
-runOnSave = true
+# F-10: a container image does not need Streamlit's source watcher; leaving it
+# on made the server watch app files for changes in production.
+runOnSave = false
+
+[browser]
+# No phone-home usage statistics from the deployment.
+gatherUsageStats = false
 
 [theme]
 base="dark"

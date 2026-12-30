@@ -11,6 +11,9 @@ from config import (
     DEFAULT_MAX_SCRAPE,
     DEFAULT_PRESET,
     DEFAULT_THREADS,
+    DEPTH_LIMITS,
+    MAX_CUSTOM_INSTRUCTIONS_CHARS,
+    MAX_QUERY_CHARS,
     RobinConfig,
     redact_secrets,
 )
@@ -166,6 +169,30 @@ def run_investigation(cfg: Optional[RobinConfig],
                       llm_factory: Optional[Callable[[], object]] = None,
                       save: bool = True) -> Investigation:
     """Run one investigation start to finish and return it."""
+    # F-06: the schema and widget bounds are repeated here so every caller is
+    # held to them. Text beyond the limits is refused; depth values are
+    # clamped into their ranges (a caller passing 1..10 keeps its value).
+    query = "" if query is None else str(query)
+    custom_instructions = ("" if custom_instructions is None
+                           else str(custom_instructions))
+    if len(query) > MAX_QUERY_CHARS:
+        raise ValueError("query is longer than %d characters" % MAX_QUERY_CHARS)
+    if len(custom_instructions) > MAX_CUSTOM_INSTRUCTIONS_CHARS:
+        raise ValueError("custom_instructions is longer than %d characters"
+                         % MAX_CUSTOM_INSTRUCTIONS_CHARS)
+
+    def _bounded(value, name, default):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(1, min(number, DEPTH_LIMITS[name][1]))
+
+    max_results = _bounded(max_results, "max_results", DEFAULT_MAX_RESULTS)
+    max_scrape = _bounded(max_scrape, "max_scrape", DEFAULT_MAX_SCRAPE)
+    content_chars = _bounded(content_chars, "content_chars", DEFAULT_CONTENT_CHARS)
+    threads = _bounded(threads, "threads", DEFAULT_THREADS)
+
     def build_llm():
         return llm_factory() if llm_factory is not None else get_llm(model, cfg)
     def stage(name):
@@ -222,7 +249,7 @@ def run_investigation(cfg: Optional[RobinConfig],
     stage("filter")
     try:
         inv.filtered = list(filter_results(llm, inv.refined, inv.results,
-                                           limit=max_scrape) or [])
+                                           limit=max_scrape, cfg=cfg) or [])
     except Exception as exc:
         raise PipelineError("filter", exc) from exc
 

@@ -12,11 +12,12 @@ from llm import get_llm
 from llm_utils import resolve_model_config, response_text
 
 
-def check_tor_proxy():
+def check_tor_proxy(cfg: Optional[RobinConfig] = None):
     """Test that Tor is accepting connections and can carry traffic.
 
     The SOCKS port opens about twenty seconds before Tor can build a circuit,
-    so an open port on its own is reported as starting, not up."""
+    so an open port on its own is reported as starting, not up. The notice-log
+    path comes from `cfg` when given, otherwise ROBIN_TOR_LOG (F-15)."""
     try:
         start = time.time()
         sock = socket.create_connection(("127.0.0.1", 9050), timeout=5)
@@ -24,7 +25,8 @@ def check_tor_proxy():
         latency_ms = round((time.time() - start) * 1000)
     except Exception as e:
         return {"status": "down", "latency_ms": None, "error": str(e)}
-    if not tor_bootstrapped(os.environ.get("ROBIN_TOR_LOG")):
+    log_path = cfg.tor_log if cfg is not None else os.environ.get("ROBIN_TOR_LOG")
+    if not tor_bootstrapped(log_path):
         return {"status": "starting", "latency_ms": latency_ms,
                 "error": "the SOCKS port is open but Tor has not bootstrapped yet"}
     return {"status": "up", "latency_ms": latency_ms, "error": None}

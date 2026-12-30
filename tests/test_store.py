@@ -179,8 +179,10 @@ class AnUnwritableDirectory(StoreTestCase):
         blocker = self.root / "blocker"
         blocker.write_text("a file where a directory should be")
         cases = [
+            # F-11 writes through a temp file (tempfile.mkstemp), so that is
+            # the syscall to refuse for an unwritable directory.
             ("open refused", self.dir,
-             mock.patch.object(store.Path, "open",
+             mock.patch.object(store.tempfile, "mkstemp",
                                side_effect=PermissionError(13, "Permission denied"))),
             ("mkdir refused", blocker / "sub", contextlib.nullcontext()),
         ]

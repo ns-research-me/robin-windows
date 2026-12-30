@@ -86,7 +86,7 @@ class PipelineTestCase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _filter(self, llm, query, results, limit=20):
+    def _filter(self, llm, query, results, limit=20, cfg=None):
         self.filter_calls.append({"results": list(results), "limit": limit})
         return list(self.filtered)
 
@@ -292,7 +292,8 @@ class Saving(PipelineTestCase):
 
     def test_a_failed_save_does_not_fail_the_investigation(self):
         quiet_logger(self, "store")
-        with mock.patch.object(store.Path, "open",
+        # F-11 saves through tempfile.mkstemp first; refuse that syscall.
+        with mock.patch.object(store.tempfile, "mkstemp",
                                side_effect=PermissionError(13, "Permission denied")):
             inv = self.run_it()
         self.assertEqual(inv.status, pipeline.STATUS_OK)

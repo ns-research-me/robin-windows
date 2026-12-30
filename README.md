@@ -73,7 +73,7 @@ touch .env   # then add your API key to it
 docker run --rm \
    -v "$(pwd)/.env:/app/.env" \
    --add-host=host.docker.internal:host-gateway \
-   -p 8501:8501 \
+   -p 127.0.0.1:8501:8501 \
    apurvsg/robin:latest
 ```
 
@@ -86,7 +86,7 @@ docker run --rm \
 >    -v "$(pwd)/.env:/app/.env" \
 >    -v robin-investigations:/app/investigations \
 >    --add-host=host.docker.internal:host-gateway \
->    -p 8501:8501 \
+>    -p 127.0.0.1:8501:8501 \
 >    apurvsg/robin:latest
 > ```
 > Or mount a local directory, if you want the JSON files on your own disk:
@@ -95,7 +95,7 @@ docker run --rm \
 >    -v "$(pwd)/.env:/app/.env" \
 >    -v "$(pwd)/investigations:/app/investigations" \
 >    --add-host=host.docker.internal:host-gateway \
->    -p 8501:8501 \
+>    -p 127.0.0.1:8501:8501 \
 >    apurvsg/robin:latest
 > ```
 > Investigations are saved to the `investigations/` folder in your working directory and can be loaded from the **Past Investigations** panel in the sidebar.
@@ -103,6 +103,9 @@ docker run --rm \
 > Create the folder yourself first (`mkdir -p investigations`) so Docker does not create it as root. The container runs as UID 1000, and on Linux a folder owned by anyone else is read-only to it — Robin prints one warning and the save fails, though the investigation still runs. If you hit that, or your own UID isn't 1000, use the named volume above, or see [Saved investigations fail with permission denied on Linux](TROUBLESHOOTING.md#saved-investigations-fail-with-permission-denied-on-linux).
 
 - Open your browser and navigate to `http://localhost:8501`
+
+> [!IMPORTANT]
+> The UI has no built-in user accounts. On first start the container generates an access token and prints it to its log (`UI access token (ROBIN_UI_TOKEN): ...`); enter it on the page. Set your own with `-e ROBIN_UI_TOKEN=<long-random-value>`, or pass `-e ROBIN_UI_ALLOW_UNAUTHENTICATED=1` to turn the gate off (only for a trusted network). The publish flag above binds the port to `127.0.0.1`; if you expose the UI beyond localhost, put it behind TLS and a reverse proxy. Never publish it without a token.
 
 ### Build it yourself
 
@@ -119,7 +122,7 @@ Then use the same run commands with `robin` in place of `apurvsg/robin:latest`:
 docker run --rm \
    -v "$(pwd)/.env:/app/.env" \
    --add-host=host.docker.internal:host-gateway \
-   -p 8501:8501 \
+   -p 127.0.0.1:8501:8501 \
    robin
 ```
 
@@ -128,7 +131,7 @@ docker run --rm \
    -v "$(pwd)/.env:/app/.env" \
    -v "$(pwd)/investigations:/app/investigations" \
    --add-host=host.docker.internal:host-gateway \
-   -p 8501:8501 \
+   -p 127.0.0.1:8501:8501 \
    robin
 ```
 
@@ -251,9 +254,10 @@ infrastructure rather than on your machine.
 
 ### Security
 
-- Nothing sends, executes, or runs a shell. The only writes are saved reports,
-  into `investigations/` under a filename Robin picks; the agent never names a
-  path.
+- Nothing sends, executes, or runs a shell. The agent's writes are saved
+  reports into `investigations/` under a filename Robin picks (it never names a
+  path); Robin also caches the provider model list at
+  `~/.robin/models_cache.json` (or `ROBIN_CACHE_DIR`).
 - Searches, page scrapes and search-engine health checks go through Tor, so the
   app you are using never fetches a dark web page itself. Model provider calls
   and the model list refresh go directly, not through Tor.

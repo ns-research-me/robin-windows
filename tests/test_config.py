@@ -8,6 +8,7 @@ import requests
 
 import config
 import health
+import http_safe
 import llm
 import llm_utils
 import model_registry
@@ -235,11 +236,11 @@ class SecretsStayOutOfErrors(unittest.TestCase):
         """In the query string it would land in every error that quotes the URL."""
         key, seen = self.SECRETS["GOOGLE_API_KEY"], {}
 
-        def fake_get(url, headers=None, timeout=None):
+        def fake_get(url, headers=None, timeout=None, **kwargs):
             seen["url"], seen["headers"] = url, dict(headers or {})
             raise RuntimeError("stop here")
 
-        with mock.patch.object(model_registry.requests, "get", fake_get):
+        with mock.patch.object(http_safe, "_http_get", fake_get):
             with self.assertRaises(RuntimeError):
                 model_registry._fetch_google(from_env(GOOGLE_API_KEY=key))
         self.assertNotIn(key, seen["url"])
@@ -295,7 +296,7 @@ class TwoConfigsStaySeparate(unittest.TestCase):
         self.addCleanup(llm_utils._probe_cache.clear)
         self.probes = []
         for patcher in (registry(),
-                        mock.patch.object(llm_utils.requests, "get", side_effect=self.fake_get)):
+                        mock.patch.object(http_safe, "_http_get", side_effect=self.fake_get)):
             patcher.start()
             self.addCleanup(patcher.stop)
 

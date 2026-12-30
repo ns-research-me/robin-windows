@@ -14,6 +14,7 @@ from unittest import mock
 import requests
 
 import health
+import http_safe
 import llm
 import llm_utils
 import model_registry
@@ -420,7 +421,7 @@ class RefreshStampsOnlyASuccess(RegistryTestCase):
         cfg = RobinConfig(openai_api_key="fake-openai-" + "NOTREAL" * 3, ollama_base_url=None)
         refused = mock.Mock(**{"raise_for_status.side_effect": requests.HTTPError(
             "401 Unauthorized: bad key " + cfg.openai_api_key)})
-        with mock.patch.object(model_registry.requests, "get", return_value=refused), \
+        with mock.patch.object(http_safe, "_http_get", return_value=refused), \
                 self.assertLogs("model_registry", level="WARNING") as logs:
             model_registry.refresh(cfg)
         self.assertNotIn(cfg.openai_api_key, "\n".join(logs.output))
@@ -607,7 +608,7 @@ class TheOllamaProbe(unittest.TestCase):
                                 (requests.ConnectionError("refused"), [])):
             with self.subTest(expected=expected):
                 llm_utils._probe_cache.clear()
-                with mock.patch.object(llm_utils.requests, "get", side_effect=[reply]) as get:
+                with mock.patch.object(http_safe, "_http_get", side_effect=[reply]) as get:
                     self.assertEqual(llm_utils.fetch_ollama_models(cfg), expected)
                 self.assertEqual(get.call_args.args, ("http://ollama.test:11434/api/tags",))
 
@@ -656,7 +657,8 @@ class TheFollowUpModel(unittest.TestCase):
         with open("mcp_server.py", encoding="utf-8") as handle:
             source = handle.read()
         self.assertIn('model = "host sampling"', source)
-        self.assertIn('model: str = "host"', source)
+        # F-06 added a Field(max_length=...) annotation around the same default.
+        self.assertRegex(source, r'model: Annotated\[[^\]]*\] = "host"')
         self.assertLessEqual({"host", "host sampling"}, pipeline.HOST_MODEL_MARKERS)
 
     def test_the_ui_follow_up_resolves_its_model_through_followup_model(self):

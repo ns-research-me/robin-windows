@@ -404,15 +404,24 @@ class SavedInvestigationsAsResources(unittest.TestCase):
         (self.root / "outside.json").write_text(json.dumps({"query": "SECRET"}))
         (self.dir / "sub").mkdir()
         (self.dir / "sub" / "investigation_x.json").write_text("{}")
-        (self.dir / "investigation_link.json").symlink_to(self.root / "outside.json")
-        refused = ("../investigation_secret.json", "..%2Finvestigation_secret.json",
-                   "sub/investigation_x.json", "notes.txt", ".json", "investigation_link.json")
+        refused = ["../investigation_secret.json", "..%2Finvestigation_secret.json",
+                   "sub/investigation_x.json", "notes.txt", ".json"]
+        try:
+            (self.dir / "investigation_link.json").symlink_to(self.root / "outside.json")
+        except OSError:
+            # Windows needs SeCreateSymbolicLinkPrivilege (or Developer Mode).
+            # The name guard below still refuses the name; the symlink escape
+            # itself is exercised on hosts that can create links.
+            pass
+        else:
+            refused.append("investigation_link.json")
         for name in refused:
             with self.subTest(uri=name), self.assertRaises(McpError):
                 self.read("robin://investigations/" + name)
-        for name in refused + ("/etc/passwd", "investigation_.json",
+        for name in refused + ["/etc/passwd", "investigation_.json",
+                               "investigation_link.json",
                                "investigation_x.json\x00.txt",
-                               "investigation_x/../../investigation_secret.json", ""):
+                               "investigation_x/../../investigation_secret.json", ""]:
             self.assertIsNone(mcp_server._read_saved_investigation(self.dir, name), name)
         self.assertIsNotNone(mcp_server._read_saved_investigation(self.dir, self.path.name))
 

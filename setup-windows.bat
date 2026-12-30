@@ -61,7 +61,7 @@ if not exist "tor\tor.exe" (
         echo NOTE: tor.exe was not found yet. Robin needs Tor to search.
         echo Download the Tor Expert Bundle from
         echo   https://www.torproject.org/download/tor/
-        echo and extract it so tor.exe is at:  %~dp0tor\tor.exe
+        echo and extract it so tor.exe is at:  "%~dp0tor\tor.exe"
         echo ^(Installing Tor Browser also works - Robin finds it.^)
     )
 )

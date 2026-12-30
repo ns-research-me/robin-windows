@@ -7,6 +7,7 @@ from typing import Callable, Optional, List
 from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mistralai import ChatMistralAI
+import http_safe
 import model_registry
 from langchain_core.callbacks.base import BaseCallbackHandler
 import hashlib
@@ -186,6 +187,10 @@ def _normalize_model_name(name: str) -> str:
 # provider's connect timeout, yet a newly started one appears within 30 s.
 _PROBE_TTL_SECONDS = 30
 _PROBE_TIMEOUT = 2
+# F-19: the UI lets a session change its custom provider URL, and each distinct
+# identity adds a probe-cache entry. Cap the memo so repeated URL changes (or
+# many sessions) cannot grow it without bound for the process lifetime.
+MAX_PROBE_CACHE_ENTRIES = 128
 _probe_cache = {}
 
 
@@ -205,6 +210,9 @@ def _ttl_cached(identity):
                 return cached[1]
             value = fn(cfg)
             _probe_cache[key] = (now, value)
+            if len(_probe_cache) > MAX_PROBE_CACHE_ENTRIES:
+                oldest = min(_probe_cache, key=lambda k: _probe_cache[k][0])
+                _probe_cache.pop(oldest, None)
             return value
         wrapper.__name__ = fn.__name__
         wrapper.__doc__ = fn.__doc__
@@ -232,16 +240,22 @@ def fetch_ollama_models(cfg: RobinConfig) -> List[str]:
         return []
 
     try:
-        resp = requests.get(urljoin(base_url, "api/tags"), timeout=_PROBE_TIMEOUT)
-        resp.raise_for_status()
-        models = resp.json().get("models", [])
+        data = http_safe.bounded_get_json(urljoin(base_url, "api/tags"),
+                                          timeout=_PROBE_TIMEOUT)
+        if not isinstance(data, dict):
+            return []
+        models = data.get("models") or []
+        if not isinstance(models, list):
+            return []
         available = []
         for m in models:
+            if not isinstance(m, dict):
+                continue
             name = m.get("name") or m.get("model")
-            if name:
+            if isinstance(name, str) and name:
                 available.append(name)
         return available
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError, TypeError):
         ollama_base_url = cfg.ollama_base_url
         if ollama_base_url and ("localhost" in ollama_base_url.lower() or "127.0.0.1" in ollama_base_url.lower()):
             logging.warning(
@@ -259,11 +273,15 @@ def fetch_llama_cpp_models(cfg: RobinConfig) -> List[str]:
 
     base = cfg.llama_cpp_base_url.rstrip("/")
     try:
-        resp = requests.get(f"{base}/v1/models", timeout=_PROBE_TIMEOUT)
-        resp.raise_for_status()
-        data = resp.json().get("data", [])
-        return [m["id"] for m in data if "id" in m]
-    except (requests.RequestException, ValueError, KeyError):
+        data = http_safe.bounded_get_json(f"{base}/v1/models", timeout=_PROBE_TIMEOUT)
+        if not isinstance(data, dict):
+            return []
+        rows = data.get("data") or []
+        if not isinstance(rows, list):
+            return []
+        return [m["id"] for m in rows
+                if isinstance(m, dict) and isinstance(m.get("id"), str)]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
         return []
 
 
@@ -276,10 +294,15 @@ def fetch_custom_api_models(cfg: RobinConfig) -> List[str]:
     if not base.endswith("/v1"):
         base += "/v1"
     try:
-        resp = requests.get(f"{base}/models", timeout=_PROBE_TIMEOUT)
-        resp.raise_for_status()
-        return [m["id"] for m in resp.json().get("data", []) if "id" in m]
-    except (requests.RequestException, ValueError, KeyError):
+        data = http_safe.bounded_get_json(f"{base}/models", timeout=_PROBE_TIMEOUT)
+        if not isinstance(data, dict):
+            return []
+        rows = data.get("data") or []
+        if not isinstance(rows, list):
+            return []
+        return [m["id"] for m in rows
+                if isinstance(m, dict) and isinstance(m.get("id"), str)]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
         return []
 
 

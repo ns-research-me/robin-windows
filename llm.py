@@ -3,7 +3,7 @@ import json
 import openai
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from llm_utils import ChatOpenAI, _common_llm_params, resolve_model_config, get_model_choices, response_text
-from config import RobinConfig
+from config import RobinConfig, redact_secrets
 from scrape import fence_overhead, fence_untrusted
 # Prompt text lives in prompts.py, so the MCP server serves the exact words
 # this module sends.
@@ -81,6 +81,9 @@ def _ensure_credentials(model_choice: str, llm_class, model_params: dict,
         base_url = (model_params or {}).get("base_url", "").lower()
         if "openrouter" in base_url:
             _require(cfg.openrouter_api_key, "OPENROUTER_API_KEY", "OpenRouter")
+        elif (cfg.openrouter_api_key and cfg.openrouter_base_url
+              and base_url and base_url.rstrip("/") == cfg.openrouter_base_url.lower().rstrip("/")):
+            pass  # A custom OpenRouter-compatible gateway (F-35).
         elif base_url and ("localhost" in base_url or "127.0.0.1" in base_url):
             pass  # A local model needs no API key.
         elif cfg.llama_cpp_base_url and base_url.rstrip("/") in (
@@ -129,7 +132,11 @@ def _iter_selected_indices(payload, max_span=100):
     consumed = []
     for match in _RANGE_RE.finditer(payload):
         start, end = int(match.group(1)), int(match.group(2))
-        if 0 < end - start < max_span:
+        if end > start:
+            # Clamp an over-long range (e.g. "1-100000" for 12 results) to the
+            # span budget instead of silently ignoring it and keeping only the
+            # start number (R11-F1).
+            end = min(end, start + max_span)
             consumed.append((match.span(), list(range(start, end + 1))))
 
     out, covered = [], set()
@@ -162,20 +169,26 @@ def _strip_leading_label(reply):
     return tail[:cut.start()] if cut else tail
 
 
-def filter_results(llm, query, results, limit=20):
+def filter_results(llm, query, results, limit=20, cfg=None):
     """Pick up to `limit` results worth scraping, most relevant first.
 
     `limit` is the caller's scrape budget, so the model ranks only what is read.
     """
-    return filter_results_detailed(llm, query, results, limit=limit)[0]
+    return filter_results_detailed(llm, query, results, limit=limit, cfg=cfg)[0]
 
 
-def filter_results_detailed(llm, query, results, limit=20):
+# F-07: a model reply is untrusted text too. Parsing is bounded so a rigged or
+# runaway reply (thousands of ranges) cannot expand into millions of indices.
+MAX_SELECTION_CHARS = 20_000
+MAX_FILTER_LIMIT = 1_000
+
+
+def filter_results_detailed(llm, query, results, limit=20, cfg=None):
     """`filter_results`, plus the model's raw reply: (selected, reply)."""
     if not results:
         return [], None
 
-    limit = max(1, int(limit))
+    limit = max(1, min(int(limit), MAX_FILTER_LIMIT))
 
     # Substitute the budget before the template is built, so ChatPromptTemplate
     # still sees only {query} as a variable.
@@ -192,7 +205,7 @@ def filter_results_detailed(llm, query, results, limit=20):
     except openai.RateLimitError as e:
         logging.warning(
             "Rate limited (%s). Truncating to web titles only with %d characters.",
-            e, TRUNCATED_TITLE_CHARS,
+            redact_secrets(e, cfg), TRUNCATED_TITLE_CHARS,
         )
         # A second 429 propagates: a rate limit is a failed filter, not a
         # judgment that nothing was relevant.
@@ -200,19 +213,19 @@ def filter_results_detailed(llm, query, results, limit=20):
         result_indices = chain.invoke({"query": query, "results": final_str})
 
     # Strip a leading label before parsing: in "Top 7: 3, 9, 12" the 7 belongs
-    # to the label and is not a selected index.
-    payload = _strip_leading_label(result_indices)
+    # to the label and is not a selected index. Read at most the first 20,000
+    # characters of the reply.
+    payload = _strip_leading_label((result_indices or "")[:MAX_SELECTION_CHARS])
     parsed_indices = []
-    # The span grows with the list: with 101 results "1-101" is a valid answer.
-    for token in _iter_selected_indices(payload, max_span=max(100, len(results))):
-        if 1 <= token <= len(results):
-            parsed_indices.append(token)
-
-    # Remove duplicates while preserving order.
     seen = set()
-    parsed_indices = [
-        i for i in parsed_indices if not (i in seen or seen.add(i))
-    ]
+    # The span grows with the list: with 101 results "1-101" is a valid answer.
+    # Stop once `limit` unique valid indices exist: later tokens are sliced off.
+    for token in _iter_selected_indices(payload, max_span=max(100, len(results))):
+        if 1 <= token <= len(results) and token not in seen:
+            seen.add(token)
+            parsed_indices.append(token)
+            if len(parsed_indices) >= limit:
+                break
 
     if not parsed_indices:
         # No blind fallback. An empty selection normally means nothing matches
@@ -246,9 +259,11 @@ def _sanitize_title(title: str) -> str:
 
     isalnum is Unicode-aware, so Cyrillic, CJK and Arabic titles survive.
     """
+    if not isinstance(title, str):
+        title = "" if title is None else str(title)
     cleaned = "".join(
         ch if (ch.isalnum() or ch in _TITLE_PUNCT) else " "
-        for ch in (title or "")
+        for ch in title
     )
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -387,7 +402,12 @@ def build_followup_context(query, refined, sources, scraped, summary, char_budge
 
     Original and refined query, sources, summary, and a char-budgeted slice of
     the scraped pages (absent for investigations loaded from disk)."""
-    parts = [f"ORIGINAL QUERY: {query}", f"REFINED QUERY: {refined}"]
+    # F-31: saved queries can carry remote/model text and forged delimiters;
+    # fence them so follow-up context keeps every untrusted string contained.
+    parts = [
+        "ORIGINAL QUERY:\n" + fence_untrusted(str(query), "the original query"),
+        "REFINED QUERY:\n" + fence_untrusted(str(refined), "the refined query"),
+    ]
     if sources:
         src_lines = "\n".join(
             f"- {s.get('title', 'Untitled')} ({s.get('link', '')})" for s in sources
@@ -395,7 +415,11 @@ def build_followup_context(query, refined, sources, scraped, summary, char_budge
         # Titles are engine-written: fenced like the pages they point at.
         parts.append("SOURCES:\n" + fence_untrusted(src_lines, SEARCH_RESULTS_SOURCE))
     if summary:
-        parts.append("INVESTIGATION SUMMARY:\n" + str(summary))
+        # F-14: the summary is model output derived from untrusted pages (a
+        # page's instruction can survive into it), so it is fenced like the
+        # pages it came from rather than trusted as framing.
+        parts.append("INVESTIGATION SUMMARY:\n" + fence_untrusted(
+            str(summary), "model report derived from untrusted pages"))
     if scraped:
         # The budget goes to the flattener rather than a slice afterwards, so
         # every page's fence reaches the model with its closing line.
@@ -452,7 +476,7 @@ def suggest_pivots(llm, query, content, preset="threat_intel", max_pivots=5):
     try:
         raw = chain.invoke({"query": query, "content": raw_content})
     except Exception as e:
-        logging.warning("Pivot suggestion call failed: %s", e)
+        logging.warning("Pivot suggestion call failed: %s", redact_secrets(e))
         return []
 
     # Defensive parse: strip code fences, extract the first JSON array.

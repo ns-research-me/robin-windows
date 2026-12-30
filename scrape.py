@@ -155,7 +155,14 @@ def url_policy_problem(url, allow_clearweb=False):
     Applies to the first URL and every redirect hop: http or https only, no
     ambiguous host even with `allow_clearweb`, and no clearweb host without it.
     """
-    if urlparse(url or "").scheme not in ("http", "https"):
+    if not isinstance(url, str) or not url:
+        return STATUS_ERROR, "invalid URL"
+    try:
+        scheme = urlparse(url).scheme
+    except ValueError:
+        # e.g. an unmatched '[' in the authority (http://[bad/x) raises here.
+        return STATUS_ERROR, "invalid URL"
+    if scheme not in ("http", "https"):
         return STATUS_ERROR, "unsupported scheme"
     if _outbound_host(url) is None:
         return STATUS_ERROR, "rejected: userinfo, a backslash or whitespace in the host part"
@@ -344,11 +351,14 @@ UNTRUSTED_HEADER = (
 # Anything that reads as one of Robin's own delimiters, so a page cannot close
 # the fence early and continue outside it. Matched on the name with any
 # separators between its words, so `end robin untrusted content` counts.
-_SENTINEL_RE = re.compile(
-    r"(?:<+\s*/?\s*)?(?:END[\s_-]*)?ROBIN[\s_-]*UNTRUSTED[\s_-]*CONTENT"
-    r"(?:[^<>\n]{0,500}?>+)?",
-    re.IGNORECASE,
-)
+#
+# Scanned by hand in linear time. One regex with the optional `<+` prefix,
+# optional END and optional trailing `...>` group backtracked quadratically on
+# a long run of `<` (a page can send 50,000 of them as `&lt;` entities, which
+# cost ~100 seconds per fence); every piece below is visited once.
+_SENTINEL_CORE_RE = re.compile(r"ROBIN[\s_-]*UNTRUSTED[\s_-]*CONTENT", re.IGNORECASE)
+_SENTINEL_MAX_TAIL = 500
+_SENTINEL_SEPARATORS = "_-"
 _DEFANGED = "[robin: delimiter removed]"
 
 
@@ -361,6 +371,60 @@ def _fold_char(ch):
     )
 
 
+def _sentinel_start(text, core_start, floor):
+    """Extend a core match backwards over its optional `<...END` prefix."""
+    # `(?:END[\s_-]*)?` sits immediately before ROBIN.
+    sep = core_start
+    while sep > floor and (text[sep - 1].isspace() or text[sep - 1] in _SENTINEL_SEPARATORS):
+        sep -= 1
+    end_start = None
+    if sep - 3 >= floor and text[sep - 3:sep].upper() == "END":
+        end_start = sep - 3
+    prefix_end = end_start if end_start is not None else core_start
+    # `(?:<+\s*/?\s*)?` sits immediately before END (or ROBIN without END).
+    cursor = prefix_end
+    while cursor > floor and text[cursor - 1].isspace():
+        cursor -= 1
+    if cursor > floor and text[cursor - 1] == "/":
+        cursor -= 1
+    while cursor > floor and text[cursor - 1].isspace():
+        cursor -= 1
+    brackets = cursor
+    while brackets > floor and text[brackets - 1] == "<":
+        brackets -= 1
+    if brackets < cursor:
+        return brackets
+    return end_start if end_start is not None else core_start
+
+
+def _sentinel_end(text, end):
+    """Extend a core match over its optional `[^<>\n]{0,500}>+` tail."""
+    stop = min(len(text), end + _SENTINEL_MAX_TAIL + 1)
+    for index in range(end, stop):
+        ch = text[index]
+        if ch == ">":
+            while index < len(text) and text[index] == ">":
+                index += 1
+            return index
+        if ch == "<" or ch == "\n":
+            return end
+    return end
+
+
+def _sentinel_spans(text):
+    """Non-overlapping (start, end) spans that read as Robin delimiters."""
+    spans, last = [], 0
+    for core in _SENTINEL_CORE_RE.finditer(text):
+        core_start, end = core.span()
+        start = _sentinel_start(text, core_start, last)
+        if start < last:
+            continue
+        end = _sentinel_end(text, end)
+        spans.append((start, end))
+        last = end
+    return spans
+
+
 def _defang_sentinels(text):
     """Replace anything that reads as a Robin delimiter, lookalikes included.
 
@@ -370,26 +434,27 @@ def _defang_sentinels(text):
     if not text:
         return text
     if text.isascii():
-        return _SENTINEL_RE.sub(_DEFANGED, text)
-    folded = []
-    origin = []
-    for index, ch in enumerate(text):
-        piece = _fold_char(ch)
-        folded.append(piece)
-        origin.extend([index] * len(piece))
-    folded = "".join(folded)
+        spans = _sentinel_spans(text)
+    else:
+        folded = []
+        origin = []
+        for index, ch in enumerate(text):
+            piece = _fold_char(ch)
+            folded.append(piece)
+            origin.extend([index] * len(piece))
+        folded = "".join(folded)
+        spans = [(origin[start], origin[end - 1] + 1)
+                 for start, end in _sentinel_spans(folded)]
+    if not spans:
+        return text
     out = []
     last = 0
-    for match in _SENTINEL_RE.finditer(folded):
-        start = origin[match.start()]
-        end = origin[match.end() - 1] + 1
+    for start, end in spans:
         if start < last:
             continue
         out.append(text[last:start])
         out.append(_DEFANGED)
         last = end
-    if not out:
-        return text
     out.append(text[last:])
     return "".join(out)
 

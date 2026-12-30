@@ -36,9 +36,13 @@ pieces:
 ## Install & run
 
 ```bat
-setup-windows.bat   :: once
-run-windows.bat     :: every time
+setup-windows.bat
+run-windows.bat
 ```
+
+Run `setup-windows.bat` once; run `run-windows.bat` every time after that.
+(Do not paste trailing `::` comments on the command line — `%*` forwards them
+to the launcher and argparse will reject them.)
 
 Then open http://localhost:8501 if your browser doesn't open by itself.
 Stop Robin with Ctrl+C in the console window. Tor keeps running in the
@@ -46,6 +50,13 @@ background for the next launch; end `tor.exe` in Task Manager if you want
 it fully stopped.
 
 For the MCP server instead of the web UI: `run-windows.bat --mcp`.
+
+The Windows launcher binds Streamlit to `127.0.0.1` only, so the page is
+reachable only from this machine. To require an access token as well (the
+Docker image does this by default), set `ROBIN_UI_TOKEN` to a long random
+value before starting Robin and enter it on the page. Do not expose the port
+to a network via `--port` alone: the UI logs in no one and can spend your API
+keys and read saved investigations.
 
 ## Configuration
 

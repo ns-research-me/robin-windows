@@ -111,7 +111,7 @@ sets it explicitly, defaulting to 32768.
   container cleans itself up on exit; if you added `--name robin` yourself,
   you need to remove it between runs.
 - **Port 8501 in use by something else**: map a different one, for example
-  `-p 8600:8501`, then open `http://localhost:8600`.
+  `-p 127.0.0.1:8600:8501`, then open `http://localhost:8600`.
 - **`.env` not picked up**: the mount is literal. Run the command from the
   directory that holds your `.env`, or give the full path in place of
   `$(pwd)/.env`.
@@ -161,7 +161,7 @@ Two fixes work. Pick one:
      -v "$(pwd)/.env:/app/.env" \
      -v robin-investigations:/app/investigations \
      --add-host=host.docker.internal:host-gateway \
-     -p 8501:8501 \
+     -p 127.0.0.1:8501:8501 \
      apurvsg/robin:latest
   ```
 - **Keep the folder, and give it to UID 1000.** This is the fix when you want

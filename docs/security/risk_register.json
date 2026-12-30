@@ -1,0 +1,468 @@
+{
+  "schema_version": "1.0",
+  "title": "Robin Windows living risk register (Round 6)",
+  "last_reviewed": "2026-12-27",
+  "source_of_existing_risks": "robin-audit/repo/SECURITY.md (identical text block in robin-audit/repo-r2/SECURITY.md), section 'Residual risks'",
+  "evidence_baseline": {
+    "repo": "robin-audit/repo, branch security/fortress-hardening, HEAD dd919ef, working tree clean at review time",
+    "repo_r2": "robin-audit/repo-r2, branch security/rounds-2-11, uncommitted working-tree changes in llm_utils.py, mcp_server.py, store.py, ui.py plus new tests/test_round2_hardening.py",
+    "note": "Observability signals (quota_pressure, engines_failing, tool_errors, tor_unavailable) and the store.audit log exist only in the repo-r2 working tree at review time; they are not in repo HEAD dd919ef."
+  },
+  "cadence": {
+    "monthly_status_check": "At each monthly chaos game day; owner confirms status, changes likelihood/impact if warranted, and records any new residual in the tried/survived/changed log.",
+    "formal_review": "2027-03-31 at the quarterly full re-audit; every entry is re-reviewed, re-rated, closed, or carried forward with a new review_date.",
+    "incident_trigger": "Any incident or new surviving attack family triggers an out-of-cycle update within 5 business days."
+  },
+  "status_legend": {
+    "open": "Action or verification is outstanding.",
+    "accepted-monitoring": "Residual accepted for now; monitored and re-reviewed at the stated date.",
+    "accepted": "Residual accepted with no near-term action beyond scheduled review.",
+    "closed": "No longer applies; requires evidence note."
+  },
+  "rating_legend": {
+    "basis": "Qualitative audit judgement, not a quantitative measurement.",
+    "values": ["Low", "Medium", "High"]
+  },
+  "risks": [
+    {
+      "id": "R-01",
+      "source": "SECURITY.md residual 1",
+      "title": "Model-level prompt injection cannot be eliminated",
+      "description": "A page can still persuade a model to write false findings or suggest a malicious pivot; fences and instructions lower probability only.",
+      "category": "Prompt injection / integrity",
+      "likelihood": "High",
+      "impact": "High",
+      "residual_rating": "High",
+      "owner": "Model integration owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "repo/prompts.py instruction that fenced text is data",
+        "repo/scrape.py linear-time fence defanging",
+        "repo/llm.py fenced follow-up context",
+        "tests/live_injection_harness.py per-model canary harness"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "poc/wave_runner.py (w1_injection_reaches_model_only_inside_fences, w1_jailbreaks_stay_inside_fenced_data_and_prompt_rules_survive, w1_trust_boundaries_hold_under_hostile_remote_text)",
+        "poc/test_wave3_properties.py::test_fence_invariants"
+      ],
+      "rationale": "Containment is testable and verified; model obedience to injected instructions is probabilistic. Operator must verify reports against sources and run the live harness per model."
+    },
+    {
+      "id": "R-02",
+      "source": "SECURITY.md residual 2",
+      "title": "No live-LLM compliance run was possible in the audit environment",
+      "description": "No provider credential existed during the audit; only offline synthetic harnesses and mock clients ran. No model-level compliance results are claimed.",
+      "category": "Assurance gap",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "QA / audit owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "tests/live_injection_harness.py shipped; --help verified",
+        "tests/model_smoke.py shipped"
+      ],
+      "evidence_refs": [
+        "deliverables/08_reaudit_and_live.md",
+        "deliverables/09_commit_series_and_delivery.md"
+      ],
+      "rationale": "Close only after running live_injection_harness and model_smoke with real provider keys per model in use and recording canary compliance."
+    },
+    {
+      "id": "R-03",
+      "source": "SECURITY.md residual 3",
+      "title": "MCP hosts can loop cheap tools within the allowance",
+      "description": "Expensive tools have per-session sliding-window allowances (20 investigations, 30 health probes per 10 min), but a host can still loop cheap tools (robin_search, robin_filter, robin_refine, robin_scrape within argument bounds). Host tool approval remains the operator control.",
+      "category": "Cost / availability",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "MCP server owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "Per-session allowances in repo/mcp_server.py",
+        "Schema and runtime bounds in repo/mcp_server.py",
+        "Host-level tool approval"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_tool_allowances.py",
+        "poc/wave_runner.py (w1_mcp_tool_gates_and_allowances_hold, w4_resource_attacker_cost_and_quota_exhaustion)"
+      ],
+      "rationale": "Accept only with host tool approval; see R-13 for session-reset amplification and R-12 for observability gaps."
+    },
+    {
+      "id": "R-04",
+      "source": "SECURITY.md residual 4",
+      "title": "No HTTP health endpoint / Docker HEALTHCHECK",
+      "description": "Health is exposed as the robin_health MCP tool and health.py checks; the container has no HEALTHCHECK because the same image serves Streamlit and stdio MCP modes.",
+      "category": "Operations / detectability",
+      "likelihood": "Medium",
+      "impact": "Low",
+      "residual_rating": "Low",
+      "owner": "Deployment / container owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted",
+      "controls": [
+        "repo/health.py",
+        "robin_health MCP tool (repo/mcp_server.py; signals/metrics lines only in repo-r2)"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_packaging.py",
+        "repo/tests/test_mcp_tools.py::RobinHealthAndModels"
+      ],
+      "rationale": "Monitored by scheduled robin_health polling instead of container health checks; see R-12 for process-local counter limitations."
+    },
+    {
+      "id": "R-05",
+      "source": "SECURITY.md residual 5",
+      "title": "Pillow 13.0.0 advisory CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9",
+      "description": "Pillow 13.0.0 is the latest release with no fixed version; requires ImageMath division or modulo on a crafted mode-I TIFF. Robin and its Streamlit usage never call ImageMath and Robin accepts no image uploads.",
+      "category": "Supply chain / dependency",
+      "likelihood": "Low",
+      "impact": "High",
+      "residual_rating": "Low",
+      "owner": "Dependency owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "requirements.txt exact pin",
+        "pip-audit run in quarterly procedure"
+      ],
+      "evidence_refs": [
+        "sast/pip_audit_final.json (106 dependencies, pillow 13.0.0, CVE-2026-137940)",
+        "repo/tests/test_deployment_hardening.py::ImageInputs::test_every_requirement_is_exactly_pinned"
+      ],
+      "rationale": "Re-check on any upstream Pillow release or new advisory; otherwise re-review at the quarterly audit."
+    },
+    {
+      "id": "R-06",
+      "source": "SECURITY.md residual 6",
+      "title": "Custom provider URLs may target loopback or private-LAN addresses by design",
+      "description": "Link-local and metadata names are blocked, but DNS names resolving to private addresses are allowed (DNS rebinding residual). Keep UI token-gated and bind port to 127.0.0.1.",
+      "category": "SSRF / network",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "Config / network owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "repo/http_safe.py validate_provider_url",
+        "Same-origin manual redirect cap and 2 MiB body cap",
+        "ROBIN_UI_TOKEN gate and 127.0.0.1 binding"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_http_safe.py",
+        "poc/wave_runner.py (w1_injection_families_are_data_not_code, w2_chained_resource_findings_stay_bounded_together)"
+      ],
+      "rationale": "Local providers (Ollama / llama.cpp / LM Studio) need loopback; residual is bounded by UI auth and loopback binding. See R-11 for the repo-r2 probe-cache cap."
+    },
+    {
+      "id": "R-07",
+      "source": "SECURITY.md residual 7",
+      "title": "apt packages in the image are not version-pinned",
+      "description": "Rebuilds take the current Debian bookworm patch level.",
+      "category": "Supply chain / container",
+      "likelihood": "Low",
+      "impact": "Medium",
+      "residual_rating": "Low",
+      "owner": "Container owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted",
+      "controls": [
+        "Digest-pinned base image",
+        "Exact-pinned direct Python dependencies"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_deployment_hardening.py::ImageInputs::test_base_image_is_pinned_by_digest"
+      ],
+      "rationale": "Rebuild on a regular cadence so Debian security updates are picked up; full OS package pinning not implemented."
+    },
+    {
+      "id": "R-08",
+      "source": "SECURITY.md residual 8",
+      "title": "Tor readiness without a notice log can treat an open SOCKS port as ready",
+      "description": "An unset or unreadable notice log is treated as ready when the SOCKS port is open; the port can open before bootstrap finishes.",
+      "category": "Availability / fail-open",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "Tor / network owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted",
+      "controls": [
+        "Configured Tor notice log scanning (64 KiB chunked overlap scan)",
+        "tor_bootstrapping response when log marker absent",
+        "robin_health tor probe"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_tor.py::TorReadiness",
+        "repo/tests/test_misc_hardening.py::TorLogScanning"
+      ],
+      "rationale": "Operators should keep a readable Tor notice log configured; otherwise document the fail-open window."
+    },
+    {
+      "id": "R-09",
+      "source": "SECURITY.md residual 9",
+      "title": "Fork identity keeps upstream MCP server label",
+      "description": "Dockerfile and server.json keep label io.github.apurvsinghgautam/robin for registry compatibility; this repository is a Windows port, not a separate registry entry.",
+      "category": "Release / provenance",
+      "likelihood": "Low",
+      "impact": "Low",
+      "residual_rating": "Low",
+      "owner": "Release / maintainer",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted",
+      "controls": [
+        "server.json and Dockerfile labels",
+        "repo/tests/test_packaging.py::TheImage::test_the_dockerfile_labels_the_server_and_pre_creates_robin_owned_directories"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md"
+      ],
+      "rationale": "Deliberate compatibility trade-off; revisit if the fork gets its own registry listing."
+    },
+    {
+      "id": "R-10",
+      "source": "SECURITY.md residual 10",
+      "title": "Windows launcher --port adds no authentication",
+      "description": "The launcher binds Streamlit to 127.0.0.1; passing --port does not add auth. Set ROBIN_UI_TOKEN before exposing it.",
+      "category": "Access control / deployment",
+      "likelihood": "Medium",
+      "impact": "High",
+      "residual_rating": "Medium",
+      "owner": "Windows packaging owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "127.0.0.1 default bind in repo/robin_windows.py",
+        "ROBIN_UI_TOKEN gate in repo/ui.py",
+        "Port validation 1..65535"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md",
+        "repo/tests/test_ui_auth.py",
+        "repo/tests/test_windows_launcher.py::DefaultsTests"
+      ],
+      "rationale": "Accepted while loopback-only is the default; set ROBIN_UI_TOKEN whenever the port is exposed beyond localhost."
+    },
+    {
+      "id": "R-11",
+      "source": "Round 2 worktree review (new)",
+      "title": "Round 2 hardening (including F-19 probe-memo cap) is uncommitted in repo-r2 and not in the delivered repo HEAD",
+      "description": "repo-r2 branch security/rounds-2-11 has working-tree changes in llm_utils.py (MAX_PROBE_CACHE_ENTRIES=128), mcp_server.py (observability counters/signals and max_chars<=1,000,000), store.py (store.audit log), ui.py (depth clamp) and new tests/test_round2_hardening.py. None are committed or merged into repo HEAD dd919ef.",
+      "category": "Delivery / configuration",
+      "likelihood": "High",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "Maintainer / security owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "repo-r2/tests/test_round2_hardening.py::ProbeMemoIsBounded::test_many_distinct_custom_endpoints_cannot_grow_the_memo_unbounded",
+        "repo-r2/tests/test_round2_hardening.py::MaxCharsIsBounded::test_schema_and_call_refuse_absurd_max_chars",
+        "repo-r2/tests/test_round2_hardening.py::ObservabilitySignals",
+        "repo-r2/tests/test_round2_hardening.py::SaveAuditTrail"
+      ],
+      "evidence_refs": [
+        "robin-audit/repo-r2 working tree (git diff --stat: 4 files changed, 81 insertions, 5 deletions; plus untracked tests/test_round2_hardening.py)",
+        "robin-audit/repo-r2/llm_utils.py: F-19 comment and MAX_PROBE_CACHE_ENTRIES",
+        "robin-audit/repo-r2/mcp_server.py: _METRICS/_METRIC_SIGNALS",
+        "robin-audit/repo-r2/store.py: audit_logger"
+      ],
+      "rationale": "Until committed and the full repo-r2 suite result is captured with a final summary, the delivered artifact does not include these fixes and the worktree can diverge or be lost."
+    },
+    {
+      "id": "R-12",
+      "source": "Round 2 observability review (new)",
+      "title": "Observability counters are process-local, pull-only, reset on restart, and cover only four closed-set signals",
+      "description": "repo-r2 _METRICS is an in-memory collections.Counter exposed only as signals:/metrics: lines in robin_health. Counters reset on process restart and are not exported or alerted on. Signals cover quota_refusals>=3 (quota_pressure), engine_outages>=2 (engines_failing), tool_errors>=3 (tool_errors), tor_down>=3 (tor_unavailable). tool_errors counts exceptions handled by _tool_error, not semantic fence escapes or XSS.",
+      "category": "Detection / observability",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "Observability / MCP owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "repo-r2/mcp_server.py _METRICS, _bump, _signal_names, _metrics_line; robin_health emits signals/metrics",
+        "repo-r2/tests/test_round2_hardening.py::ObservabilitySignals::test_health_reports_zeroed_metrics_and_ok_signal",
+        "repo-r2/tests/test_round2_hardening.py::ObservabilitySignals::test_events_move_metrics_and_raise_closed_set_signals",
+        "repo-r2/tests/test_round2_hardening.py::ObservabilitySignals::test_tool_errors_and_tor_down_signals"
+      ],
+      "evidence_refs": [
+        "robin-audit/repo-r2/mcp_server.py",
+        "robin-audit/repo-r2/tests/test_round2_hardening.py"
+      ],
+      "rationale": "Signals improve pull-based health checks but do not survive restart or page an operator; detection remains dependent on polling and external log collection."
+    },
+    {
+      "id": "R-13",
+      "source": "Round 2 quota review (new)",
+      "title": "Per-session quotas reset on a new session/process; no global cross-session or cheap-tool budget",
+      "description": "Allowances (20 investigations, 30 saves, 30 health probes per 10-minute sliding window) live in per-session state. A client reconnecting, starting a new MCP process, or looping cheap tools (robin_search/robin_filter/robin_refine/robin_scrape within bounds) can still consume Tor and LLM cost. No global or per-provider spend cap is implemented.",
+      "category": "Cost / availability",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "MCP server owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "Per-session reserves in repo/mcp_server.py _SessionState",
+        "repo/tests/test_tool_allowances.py",
+        "poc/wave_runner.py w4_resource_attacker_cost_and_quota_exhaustion"
+      ],
+      "evidence_refs": [
+        "repo/SECURITY.md residual 3",
+        "repo/tests/test_tool_allowances.py",
+        "poc/wave_runner.py"
+      ],
+      "rationale": "Requires architectural decision (global limiter or external proxy/provider spend cap); tracked separately from accepted residual R-03."
+    },
+    {
+      "id": "R-14",
+      "source": "Round 6 runbook review (new)",
+      "title": "No runtime detector for fence escape or stored XSS; detection is test/fuzz-based",
+      "description": "Wave runner, Hypothesis properties, and unit tests can detect regressions before release, but at runtime there is no semantic check that a model obeyed fences or that a stored report contains active markup. tool_errors only counts exception paths.",
+      "category": "Detection / injection",
+      "likelihood": "Medium",
+      "impact": "High",
+      "residual_rating": "Medium",
+      "owner": "Security engineering owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "poc/wave_runner.py (w1_injection_reaches_model_only_inside_fences, w1_trust_boundaries_hold_under_hostile_remote_text, w2_poisoned_scrape_to_prompt_to_saved_report_to_ui_and_followup, w4_malicious_website_controls_scraped_content, w4_script_kiddie_classics)",
+        "poc/test_wave3_properties.py::test_sanitize_markdown_invariants",
+        "tests/live_injection_harness.py canary check"
+      ],
+      "evidence_refs": [
+        "poc/wave_runner.py",
+        "poc/test_wave3_properties.py",
+        "repo/tests/test_ui_safety.py::RenderSinks::test_loaded_investigation_rendering_escapes_every_remote_field"
+      ],
+      "rationale": "Compensated by weekly persona game days, monthly chaos game day, quarterly full re-audit, and live canary harness; a runtime detector remains future work."
+    },
+    {
+      "id": "R-15",
+      "source": "Round 2 audit-log review (new)",
+      "title": "store.audit records successful saves only; no failure event, tamper-evidence, or guaranteed log sink",
+      "description": "repo-r2 store.py emits audit_logger.info('investigation_saved ...') after a successful write, with filename, bytes, query_sha256, preset, model. Failed saves log a logger.warning instead and do not emit an audit event; logs are only as durable as the host's logging configuration.",
+      "category": "Forensics / integrity",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "Storage owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "repo-r2/store.py audit_logger and _audit_token",
+        "repo-r2/tests/test_round2_hardening.py::SaveAuditTrail::test_save_emits_bounded_audit_with_query_digest_not_query"
+      ],
+      "evidence_refs": [
+        "robin-audit/repo-r2/store.py",
+        "robin-audit/repo-r2/tests/test_round2_hardening.py"
+      ],
+      "rationale": "Absence of an investigation_saved line is currently the only automated indication of save failure; add a failure audit event and ship logs off-host."
+    },
+    {
+      "id": "R-16",
+      "source": "Round 1/6 verification limitations (new)",
+      "title": "Runtime surfaces not exercised in the audit environment",
+      "description": "Docker CLI was not installed (no image build/run/restart/healthcheck, no image size measurement), no live Tor circuits were used (stubbed Tor sessions only), no live provider LLM run was possible, and Windows .bat end-to-end execution was not run.",
+      "category": "Assurance gap",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "QA / release owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "repo/tests/test_packaging.py",
+        "repo/tests/test_deployment_hardening.py",
+        "repo/tests/test_tor.py",
+        "repo/tests/live_injection_harness.py",
+        "repo/tests/model_smoke.py"
+      ],
+      "evidence_refs": [
+        "deliverables/09_commit_series_and_delivery.md",
+        "deliverables/07_attack_waves_and_fuzz.md"
+      ],
+      "rationale": "Close items as the first Docker-enabled, Tor-enabled and credentialed environment becomes available; record results in the quarterly re-audit."
+    },
+    {
+      "id": "R-17",
+      "source": "Round 6 metrics review (new)",
+      "title": "No CI pipeline; regression gates are manual and repo-r2 full-suite result is not captured with a final summary",
+      "description": "No .github/workflows files were found in repo or repo-r2; tests, waves, mutation and benchmark run manually. At review time repo-r2 r2_full_tests.txt had no visible final 'Ran N tests ... OK' summary in its tail.",
+      "category": "Assurance / process",
+      "likelihood": "Medium",
+      "impact": "Medium",
+      "residual_rating": "Medium",
+      "owner": "CI / release owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "open",
+      "controls": [
+        "Quarterly full re-audit procedure in R6_operations_runbooks.md",
+        "poc/wave_runner.py exit code and JSON summary"
+      ],
+      "evidence_refs": [
+        "robin-audit/repo/.github (ISSUE_TEMPLATE and assets only)",
+        "robin-audit/repo-r2/.github",
+        "robin-audit/r2_full_tests.txt",
+        "robin-audit/final_full_tests.txt"
+      ],
+      "rationale": "CI pass rate is undefined until a pipeline exists; manual gates are verified for repo HEAD (382 tests OK) but drift risk remains."
+    },
+    {
+      "id": "R-18",
+      "source": "Round 2 audit-log privacy review (new)",
+      "title": "store.audit query_sha256 is a deterministic digest of a possibly low-entropy query",
+      "description": "query_sha256 = SHA-256 of the query text. Anyone who can read logs and guess candidate queries can confirm a match (dictionary attack); query digest may reveal sensitive case interest even though raw query is not logged. preset and model fields are sanitized to [A-Za-z0-9_.@/+-] and bounded (40/60 chars).",
+      "category": "Privacy / forensics",
+      "likelihood": "Low",
+      "impact": "Low",
+      "residual_rating": "Low",
+      "owner": "Storage / privacy owner",
+      "review_date": "2027-03-31",
+      "monthly_check": "2027-01-31",
+      "status": "accepted-monitoring",
+      "controls": [
+        "repo-r2/store.py audit_logger format and _audit_token",
+        "repo-r2/tests/test_round2_hardening.py::SaveAuditTrail::test_save_emits_bounded_audit_with_query_digest_not_query"
+      ],
+      "evidence_refs": [
+        "robin-audit/repo-r2/store.py",
+        "robin-audit/repo-r2/tests/test_round2_hardening.py"
+      ],
+      "rationale": "Treat logs as sensitive case metadata; consider keyed hash or truncation if logs are shared outside the operator boundary."
+    }
+  ]
+}

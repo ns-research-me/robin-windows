@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -13,7 +14,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import requests
+from urllib.parse import quote, urlsplit
 
+import http_safe
 from config import redact_secrets, RobinConfig
 
 logger = logging.getLogger(__name__)
@@ -42,10 +45,18 @@ ANTHROPIC_API = "https://api.anthropic.com/v1"
 GOOGLE_API = "https://generativelanguage.googleapis.com/v1beta"
 MISTRAL_API = "https://api.mistral.ai/v1"
 
-try:
-    CACHE_TTL_SECONDS = int(float(os.getenv("MODEL_REGISTRY_TTL_HOURS", "24")) * 3600)
-except ValueError:
-    CACHE_TTL_SECONDS = 24 * 3600
+def _ttl_seconds(raw) -> int:
+    """Hours from the environment as seconds; non-finite/negative/huge falls back/clamps (F-12)."""
+    try:
+        hours = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 24 * 3600
+    if not math.isfinite(hours) or hours < 0:
+        return 24 * 3600
+    return int(min(hours, 8760.0) * 3600)
+
+
+CACHE_TTL_SECONDS = _ttl_seconds(os.getenv("MODEL_REGISTRY_TTL_HOURS", "24"))
 
 FETCH_TIMEOUT = 8
 
@@ -109,9 +120,8 @@ def _is_set(value: Optional[str]) -> bool:
 
 
 def _get_json(url: str, headers: Optional[Dict[str, str]] = None):
-    response = requests.get(url, headers=headers or {}, timeout=FETCH_TIMEOUT)
-    response.raise_for_status()
-    return response.json()
+    # F-08: validated http(s) URL, same-origin redirects only, 2 MiB body cap.
+    return http_safe.bounded_get_json(url, headers=headers or {}, timeout=FETCH_TIMEOUT)
 
 
 # --- Per-provider fetchers -------------------------------------------------
@@ -151,17 +161,22 @@ def _fetch_google(cfg: RobinConfig) -> List[str]:
         # exception message and every log line that carries the URL.
         url = GOOGLE_API + "/models?pageSize=1000"
         if token:
-            url += "&pageToken=" + token
+            url += "&pageToken=" + quote(str(token), safe="")
         data = _get_json(url, {"x-goog-api-key": cfg.google_api_key})
-        entries.extend(data.get("models", []))
+        if not isinstance(data, dict):
+            break
+        entries.extend(data.get("models") or [])
         token = data.get("nextPageToken")
         pages += 1
-        if not token or pages >= 10:
+        if (not isinstance(token, str) or not token or len(token) > 4096
+                or pages >= 10):
             break
 
     out = []
     for m in entries:
-        if "generateContent" not in m.get("supportedGenerationMethods", []):
+        if not isinstance(m, dict):
+            continue
+        if "generateContent" not in (m.get("supportedGenerationMethods") or []):
             continue
         model_id = m.get("name", "").split("/")[-1]
         if model_id and not _looks_non_chat(model_id):
@@ -186,9 +201,25 @@ def _fetch_mistral(cfg: RobinConfig) -> List[str]:
 
 
 def _openrouter_base(cfg: RobinConfig) -> str:
-    """The configured OpenRouter base URL, or the public one if it is not a URL."""
+    """The configured OpenRouter base URL, or the public one if it is not a URL.
+
+    F-25: the OpenRouter key and prompts travel in this request. A plain http://
+    gateway is accepted only on loopback; any other cleartext URL logs a warning
+    and falls back to the public HTTPS endpoint (fail closed).
+    """
     configured = (cfg.openrouter_base_url or "").strip().rstrip("/")
-    if configured.startswith("http"):
+    if configured.lower().startswith("http"):
+        try:
+            parts = urlsplit(configured)
+            host = (parts.hostname or "").lower()
+            if parts.scheme.lower() == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+                logger.warning(
+                    "OPENROUTER_BASE_URL uses cleartext http:// on %s; using "
+                    "https://openrouter.ai/api/v1 instead (use https:// or loopback).",
+                    host or "an unknown host")
+                return "https://openrouter.ai/api/v1"
+        except ValueError:
+            return "https://openrouter.ai/api/v1"
         return configured
     return "https://openrouter.ai/api/v1"
 

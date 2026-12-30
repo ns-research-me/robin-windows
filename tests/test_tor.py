@@ -172,7 +172,9 @@ class TorReadiness(unittest.TestCase):
         """probe_tor and the health check both want the port and the log."""
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
+        # Two probe connections are made and never accepted. Windows refuses a
+        # second connection once a backlog-1 listener already has one pending.
+        sock.listen(8)
         self.addCleanup(sock.close)
         half = self.log("[notice] Bootstrapped 50% (loading_descriptors)\n")
         done = self.log("[notice] Bootstrapped 100% (done): Done\n")

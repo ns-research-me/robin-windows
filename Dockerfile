@@ -1,4 +1,8 @@
-FROM python:3.11-slim AS builder
+# F-10: base image pinned by tag AND digest (Docker Hub manifest list digest
+# for python:3.11-slim-bookworm, 2026-12-23). apt packages stay at the
+# distribution's current patch level; requirements.txt pins direct Python
+# dependencies to audited versions.
+FROM python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254 AS builder
 
 # The MCP registry reads this label off the published image to confirm it
 # belongs to the io.github.apurvsinghgautam/robin server entry.
@@ -19,14 +23,16 @@ RUN DEBIAN_FRONTEND="noninteractive" apt-get update && \
 RUN groupadd --gid 1000 robin && \
     useradd --uid 1000 --gid 1000 --create-home --home-dir /home/robin robin
 
-ENV HOME=/home/robin
+ENV HOME=/home/robin \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=robin:robin . .
 

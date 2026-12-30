@@ -39,8 +39,10 @@ def find_tor(root=ROOT, environ=None, which=shutil.which):
     environ = os.environ if environ is None else environ
     override = environ.get("ROBIN_TOR_EXE")
     if override:
-        if Path(override).is_file():
-            return Path(override)
+        # Windows "Copy as path" pastes a quoted path; accept it trimmed.
+        cleaned = str(override).strip().strip('"').strip("'")
+        if cleaned and Path(cleaned).is_file():
+            return Path(cleaned)
         print(f"WARNING: ROBIN_TOR_EXE is set to {override!r} but that "
               "is not a file; ignoring it and searching normally.",
               file=sys.stderr)
@@ -86,18 +88,31 @@ def wait_for_port(port=TOR_PORT, timeout=60, sleep=time.sleep,
     return check(port)
 
 
+def _log_has_marker(log_path, marker=b"Bootstrapped 100%") -> bool:
+    """Stream-scan a log for `marker` in bounded chunks (F-12: no whole-file read)."""
+    keep = len(marker) - 1
+    try:
+        with open(log_path, "rb") as handle:
+            overlap = b""
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    return False
+                window = overlap + chunk
+                if marker in window:
+                    return True
+                overlap = window[-keep:] if keep else b""
+    except OSError:
+        return False
+
+
 def wait_for_bootstrap(log_path, timeout=120, sleep=time.sleep):
     """True once Tor's notice log reports Bootstrapped 100%."""
     if not log_path:
         return True
     deadline = time.monotonic() + timeout
     while True:
-        try:
-            text = Path(log_path).read_text(encoding="utf-8",
-                                            errors="replace")
-        except OSError:
-            text = ""
-        if "Bootstrapped 100%" in text:
+        if _log_has_marker(log_path):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -128,7 +143,7 @@ def start_tor(tor_exe, log_path):
 
 
 def ensure_tor(log_path, check_port=port_open, find=find_tor,
-               start=start_tor, wait_port=wait_for_port):
+               start=start_tor, wait_port=wait_for_port, out=None):
     """Make sure Tor is listening. Returns (ready, log_path, started).
 
     The notice log is truncated only when we actually start Tor: if Tor
@@ -136,9 +151,13 @@ def ensure_tor(log_path, check_port=port_open, find=find_tor,
     alive on purpose), its log already records "Bootstrapped 100%", and
     wiping it would make every later launch wait out the full bootstrap
     timeout for a line that will never be written again.
+
+    `out` is where status lines go; --mcp passes stderr so stdout stays the
+    JSON-RPC transport (F-23).
     """
+    out = out if out is not None else sys.stdout
     if check_port():
-        print(f"Tor already listening on 127.0.0.1:{TOR_PORT}.")
+        print(f"Tor already listening on 127.0.0.1:{TOR_PORT}.", file=out)
         return True, log_path, False
     tor_exe = find()
     if tor_exe is None:
@@ -157,7 +176,7 @@ def ensure_tor(log_path, check_port=port_open, find=find_tor,
         except OSError:
             log_path = None
             os.environ["ROBIN_TOR_LOG"] = ""
-    print(f"Starting Tor ({tor_exe})...")
+    print(f"Starting Tor ({tor_exe})...", file=out)
     start(tor_exe, log_path)
     if not wait_port():
         print("ERROR: Tor did not open its SOCKS port in time.",
@@ -178,32 +197,53 @@ def apply_windows_defaults(environ=None):
     return environ
 
 
-def ensure_env_file(root=ROOT):
+def ensure_env_file(root=ROOT, out=None):
     env_file = root / ".env"
     example = root / ".env.example"
     if not env_file.exists() and example.exists():
         shutil.copyfile(example, env_file)
         print("Created .env from .env.example — add one API key to it "
-              "(or use Ollama locally) before searching.")
+              "(or use Ollama locally) before searching.",
+              file=out if out is not None else sys.stdout)
         return True
     return False
+
+
+def _port_number(value):
+    """F-17: --port must be a TCP port, refused before anything starts."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("port must be an integer")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Launch Robin on Windows")
     parser.add_argument("--mcp", action="store_true",
                         help="run the MCP server instead of the web UI")
-    parser.add_argument("--port", type=int, default=8501)
+    parser.add_argument("--port", type=_port_number, default=8501)
     args = parser.parse_args(argv)
 
     os.chdir(ROOT)
     apply_windows_defaults()
-    ensure_env_file()
+    # In MCP mode stdout is the JSON-RPC wire: every launcher status line goes
+    # to stderr so a host reading stdout never sees "Tor already listening".
+    status_out = sys.stderr if args.mcp else sys.stdout
+    ensure_env_file(out=status_out)
 
     log_path = os.environ.get("ROBIN_TOR_LOG") or None
-    ready, log_path, started_tor = ensure_tor(log_path)
+    ready, log_path, started_tor = ensure_tor(log_path, out=status_out)
     if not ready:
-        return 1
+        if not args.mcp:
+            return 1
+        # MCP hosts expect the server promptly; Tor-dependent tools report
+        # tor_bootstrapping themselves and retry later (F-36).
+        print("WARNING: Tor could not be started; MCP server starting anyway "
+              "and Tor-dependent tools will report tor_bootstrapping.",
+              file=sys.stderr)
 
     # MCP mode skips the bootstrap wait and model warm-up: the MCP
     # client expects the server promptly, and per-request searches
